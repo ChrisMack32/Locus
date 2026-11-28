@@ -4,7 +4,7 @@ import MapKit
 import UIKit
 import UserNotifications
 
-enum TravelMode: String, CaseIterable, Identifiable {
+enum TravelMode: String, CaseIterable, Identifiable, Codable {
     case walk, run, cycle, drive
 
     var id: String { rawValue }
@@ -81,11 +81,15 @@ final class SpoofSession: ObservableObject {
 
     @Published var favorites: [SavedPlace] = []
     @Published var recents: [SavedPlace] = []
+    @Published private(set) var routeLibrary = RouteLibrary()
+    @Published private(set) var activeRouteSchedule: RouteSchedule?
 
     private var resendTimer: Timer?
     private var healthTimer: Timer?
     private var joystickTimer: Timer?
     private var routeTask: Task<Void, Never>?
+    private var scheduleTimer: Timer?
+    private var routeLibraryLoadError: Error?
     private var backgroundTask = UIBackgroundTaskIdentifier.invalid
     private var joystickVector: CGVector = .zero
     private let locationKeeper = BackgroundKeepAlive()
@@ -96,6 +100,119 @@ final class SpoofSession: ObservableObject {
     init() {
         favorites = SavedPlace.load(key: favoritesKey)
         recents = SavedPlace.load(key: recentsKey)
+        do {
+            routeLibrary = try RouteLibrary.load()
+        } catch {
+            routeLibraryLoadError = error
+            lastError = "Could not load saved routes: \(error.localizedDescription)"
+        }
+    }
+
+    func saveRoute(name: String, coordinates: [CLLocationCoordinate2D]) throws {
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { throw RouteLibraryError.missingName }
+        guard coordinates.count >= 2, coordinates.allSatisfy({ CLLocationCoordinate2DIsValid($0) }) else {
+            throw RouteLibraryError.invalidPath
+        }
+        var library = routeLibrary
+        library.routes.insert(SavedRoute(name: name, mode: travelMode, coordinates: coordinates), at: 0)
+        try updateRouteLibrary(library)
+    }
+
+    func deleteRoute(_ route: SavedRoute) throws {
+        guard activeRouteSchedule?.routeID != route.id,
+              !routeLibrary.schedules.contains(where: { $0.routeID == route.id }) else {
+            throw RouteLibraryError.routeInUse
+        }
+        var library = routeLibrary
+        library.routes.removeAll { $0.id == route.id }
+        try updateRouteLibrary(library)
+    }
+
+    func scheduleRoute(_ route: SavedRoute, start: Date, end: Date, pairing: PairingStore) throws {
+        guard pairing.hasPairingFile else { throw RouteLibraryError.missingPairing }
+        guard routeLibrary.routes.contains(where: { $0.id == route.id }) else {
+            throw RouteLibraryError.missingRoute
+        }
+        guard start > Date(), end > start else { throw RouteLibraryError.invalidTimes }
+
+        let schedule = RouteSchedule(routeID: route.id, start: start, end: end)
+        guard activeRouteSchedule?.overlaps(schedule) != true,
+              !routeLibrary.schedules.contains(where: { $0.overlaps(schedule) }) else {
+            throw RouteLibraryError.overlappingSchedule
+        }
+        var library = routeLibrary
+        library.schedules.append(schedule)
+        library.schedules.sort { $0.start < $1.start }
+        try updateRouteLibrary(library)
+        refreshRouteSchedule(pairing: pairing)
+    }
+
+    func cancelRouteSchedule(_ schedule: RouteSchedule, pairing: PairingStore) throws {
+        if activeRouteSchedule?.id == schedule.id {
+            stop(pairing: pairing)
+            return
+        }
+        var library = routeLibrary
+        library.schedules.removeAll { $0.id == schedule.id }
+        try updateRouteLibrary(library)
+        refreshRouteSchedule(pairing: pairing)
+    }
+
+    func refreshRouteSchedule(pairing: PairingStore) {
+        finishScheduledRouteIfDue(pairing: pairing)
+
+        let now = Date()
+        var library = routeLibrary
+        let due = activeRouteSchedule == nil ? library.schedules.first { $0.start <= now && now < $0.end } : nil
+        library.schedules.removeAll { $0.end <= now || $0.id == due?.id }
+        if library.schedules.count != routeLibrary.schedules.count {
+            do {
+                try updateRouteLibrary(library)
+            } catch {
+                lastError = "Could not update route schedules: \(error.localizedDescription)"
+                armRouteScheduleTimer(at: Date().addingTimeInterval(15), pairing: pairing)
+                return
+            }
+        }
+
+        if let due, Date() < due.end,
+           let route = library.routes.first(where: { $0.id == due.routeID }) {
+            if pairing.hasPairingFile {
+                activeRouteSchedule = due
+                if !startRoute(route.coordinates, mode: route.mode, pairing: pairing) {
+                    activeRouteSchedule = nil
+                }
+                finishScheduledRouteIfDue(pairing: pairing)
+            } else {
+                lastError = "Could not start \(route.name). Import an RPPairing file in Settings first."
+            }
+        }
+        armRouteScheduleTimer(at: activeRouteSchedule?.end ?? library.schedules.first?.start, pairing: pairing)
+    }
+
+    private func updateRouteLibrary(_ library: RouteLibrary) throws {
+        if let routeLibraryLoadError { throw routeLibraryLoadError }
+        try library.save()
+        routeLibrary = library
+    }
+
+    private func armRouteScheduleTimer(at date: Date?, pairing: PairingStore) {
+        scheduleTimer?.invalidate()
+        scheduleTimer = nil
+        guard let date else { return }
+        let timer = Timer(fire: date, interval: 0, repeats: false) { [weak self] _ in
+            Task { @MainActor in self?.refreshRouteSchedule(pairing: pairing) }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        scheduleTimer = timer
+    }
+
+    @discardableResult
+    private func finishScheduledRouteIfDue(pairing: PairingStore) -> Bool {
+        guard let schedule = activeRouteSchedule, Date() >= schedule.end else { return false }
+        stop(pairing: pairing)
+        return true
     }
 
     var isSpoofing: Bool {
@@ -109,11 +226,16 @@ final class SpoofSession: ObservableObject {
             lastError = "Import an RPPairing file in Settings first."
             return
         }
+        if activeRouteSchedule != nil { stop(pairing: pairing) }
         pin = coordinate
         apply(coordinate, pairing: pairing, markRecent: true)
     }
 
     func stop(pairing: PairingStore) {
+        if activeRouteSchedule != nil {
+            activeRouteSchedule = nil
+            armRouteScheduleTimer(at: routeLibrary.schedules.first?.start, pairing: pairing)
+        }
         routeTask?.cancel()
         routeTask = nil
         stopJoystick()
@@ -122,11 +244,11 @@ final class SpoofSession: ObservableObject {
         isBusy = true
         let result = LocationEngine.clear()
         isBusy = false
+        endBackground()
         switch result {
         case .success:
             simulated = nil
             status = .idle
-            endBackground()
             // Keep location updates running so the map puck / locate button
             // can return to the real GPS fix (not the leftover pin).
             locationKeeper.start()
@@ -157,6 +279,7 @@ final class SpoofSession: ObservableObject {
             lastError = "Drop a pin or teleport somewhere before using the joystick."
             return
         }
+        if activeRouteSchedule != nil { stop(pairing: pairing) }
         if simulated == nil {
             apply(start, pairing: pairing, markRecent: false)
         }
@@ -181,18 +304,25 @@ final class SpoofSession: ObservableObject {
     }
 
     func followRoute(_ coordinates: [CLLocationCoordinate2D], pairing: PairingStore) {
-        guard pairing.hasPairingFile, coordinates.count >= 2 else { return }
+        guard pairing.hasPairingFile else {
+            lastError = RouteLibraryError.missingPairing.localizedDescription
+            return
+        }
+        if activeRouteSchedule != nil { stop(pairing: pairing) }
+        startRoute(coordinates, mode: travelMode, pairing: pairing)
+    }
+
+    @discardableResult
+    private func startRoute(_ coordinates: [CLLocationCoordinate2D], mode: TravelMode, pairing: PairingStore) -> Bool {
+        guard let first = coordinates.first, coordinates.count >= 2 else { return false }
         routeTask?.cancel()
+        routeTask = nil
         stopJoystick()
-        let mode = travelMode
+        guard apply(first, pairing: pairing, markRecent: true) else { return false }
         routeTask = Task { [weak self] in
             guard let self else { return }
-            var previous = coordinates[0]
-            await MainActor.run {
-                self.apply(previous, pairing: pairing, markRecent: true)
-            }
-            for next in coordinates.dropFirst() {
-                if Task.isCancelled { break }
+            for (previous, next) in zip(coordinates, coordinates.dropFirst()) {
+                if Task.isCancelled { return }
                 let distance = CLLocation(latitude: previous.latitude, longitude: previous.longitude)
                     .distance(from: CLLocation(latitude: next.latitude, longitude: next.longitude))
                 var speed = mode.baseSpeed * Double.random(in: 0.88...1.12)
@@ -200,7 +330,6 @@ final class SpoofSession: ObservableObject {
                 let stepMeters: CLLocationDistance = min(12, max(4, speed * 0.5))
                 let steps = max(1, Int(ceil(distance / stepMeters)))
                 for i in 1...steps {
-                    if Task.isCancelled { break }
                     let t = Double(i) / Double(steps)
                     let coord = CLLocationCoordinate2D(
                         latitude: previous.latitude + (next.latitude - previous.latitude) * t,
@@ -208,13 +337,12 @@ final class SpoofSession: ObservableObject {
                     )
                     let delay = stepMeters / speed
                     try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-                    await MainActor.run {
-                        self.apply(coord, pairing: pairing, markRecent: false)
-                    }
+                    guard !Task.isCancelled, !self.finishScheduledRouteIfDue(pairing: pairing) else { return }
+                    self.apply(coord, pairing: pairing, markRecent: false)
                 }
-                previous = next
             }
         }
+        return true
     }
 
     func addFavorite(name: String, coordinate: CLLocationCoordinate2D) {
@@ -287,7 +415,8 @@ final class SpoofSession: ObservableObject {
         return false
     }
 
-    private func apply(_ coordinate: CLLocationCoordinate2D, pairing: PairingStore, markRecent: Bool) {
+    @discardableResult
+    private func apply(_ coordinate: CLLocationCoordinate2D, pairing: PairingStore, markRecent: Bool) -> Bool {
         if status == .idle || status.isDropped {
             status = .connecting
         }
@@ -312,6 +441,7 @@ final class SpoofSession: ObservableObject {
             if markRecent {
                 pushRecent(coordinate)
             }
+            return true
         case .failure(let error):
             lastError = error.localizedDescription
             if simulated != nil {
@@ -320,6 +450,7 @@ final class SpoofSession: ObservableObject {
             } else {
                 status = .idle
             }
+            return false
         }
     }
 
@@ -338,9 +469,10 @@ final class SpoofSession: ObservableObject {
 
     private func startResend(pairing: PairingStore) {
         resendTimer?.invalidate()
-        resendTimer = Timer.scheduledTimer(withTimeInterval: 8, repeats: true) { [weak self] _ in
+        resendTimer = Timer.scheduledTimer(withTimeInterval: 8, repeats: true) { [weak self] timer in
             Task { @MainActor in
-                guard let self, let sim = self.simulated else { return }
+                guard let self, timer.isValid, !self.finishScheduledRouteIfDue(pairing: pairing),
+                      let sim = self.simulated else { return }
                 _ = LocationEngine.set(
                     latitude: sim.latitude,
                     longitude: sim.longitude,
@@ -358,9 +490,10 @@ final class SpoofSession: ObservableObject {
 
     private func startHealth(pairing: PairingStore) {
         healthTimer?.invalidate()
-        healthTimer = Timer.scheduledTimer(withTimeInterval: 12, repeats: true) { [weak self] _ in
+        healthTimer = Timer.scheduledTimer(withTimeInterval: 12, repeats: true) { [weak self] timer in
             Task { @MainActor in
-                guard let self, let sim = self.simulated else { return }
+                guard let self, timer.isValid, !self.finishScheduledRouteIfDue(pairing: pairing),
+                      let sim = self.simulated else { return }
                 if case .dropped = self.status {
                     self.status = .reconnecting
                     self.apply(sim, pairing: pairing, markRecent: false)
