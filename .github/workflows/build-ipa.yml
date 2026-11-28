@@ -1,0 +1,50 @@
+name: Build Locus IPA
+
+on:
+  push:
+    branches:
+      - build/routes-ipa
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Compile Locus for iPhone
+        shell: bash
+        run: |
+          set -o pipefail
+          xcodebuild -version
+          xcodebuild -project Locus.xcodeproj -scheme Locus -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CURRENT_PROJECT_VERSION=5 build \
+            | tee "${RUNNER_TEMP}/locus-xcodebuild.log"
+      - name: Package IPA
+        shell: bash
+        run: |
+          mkdir -p package/Payload
+          ditto build/Build/Products/Release-iphoneos/Locus.app package/Payload/Locus.app
+          test -x package/Payload/Locus.app/Locus
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' package/Payload/Locus.app/Info.plist
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' package/Payload/Locus.app/Info.plist
+          (cd package && zip -qry ../Locus-Routes.ipa Payload)
+          unzip -tq Locus-Routes.ipa
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: Locus-Routes-IPA
+          path: Locus-Routes.ipa
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: failure()
+        with:
+          name: Xcode-build-log
+          path: ${{ runner.temp }}/locus-xcodebuild.log
+          if-no-files-found: ignore
+          retention-days: 3
