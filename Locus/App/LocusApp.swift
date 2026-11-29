@@ -1,9 +1,11 @@
 import SwiftUI
+import UIKit
 
 @main
 struct LocusApp: App {
     @StateObject private var session = SpoofSession()
     @StateObject private var pairing = PairingStore()
+    @Environment(\.scenePhase) private var scenePhase
     @AppStorage(SetupGate.defaultsKey) private var setupComplete = false
 
     /// Map when setup finished, or when already paired outside this walkthrough.
@@ -34,6 +36,16 @@ struct LocusApp: App {
                     SetupGate.markComplete()
                     setupComplete = true
                 }
+                if showMap { session.refreshRouteSchedule(pairing: pairing) }
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if showMap, phase == .active { session.refreshRouteSchedule(pairing: pairing) }
+            }
+            .onChange(of: showMap) { _, ready in
+                if ready { session.refreshRouteSchedule(pairing: pairing) }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
+                if showMap { session.refreshRouteSchedule(pairing: pairing) }
             }
         }
     }
