@@ -23,7 +23,7 @@ jobs:
           xcodebuild -version
           xcodebuild -project Locus.xcodeproj -scheme Locus -configuration Release \
             -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build \
-            ARCHS=arm64 CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CURRENT_PROJECT_VERSION=6 build \
+            ARCHS=arm64 CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CURRENT_PROJECT_VERSION=7 build \
             | tee "${RUNNER_TEMP}/locus-xcodebuild.log"
       - name: Package IPA
         shell: bash
@@ -32,6 +32,9 @@ jobs:
           ditto build/Build/Products/Release-iphoneos/Locus.app package/Payload/Locus.app
           test -x package/Payload/Locus.app/Locus
           test "$(xcrun lipo -archs package/Payload/Locus.app/Locus)" = arm64
+          widget=package/Payload/Locus.app/PlugIns/LocusStatusWidget.appex
+          test "$(xcrun lipo -archs "$widget/LocusStatusWidget")" = arm64
+          /usr/libexec/PlistBuddy -c 'Print :NSExtension:NSExtensionPointIdentifier' "$widget/Info.plist"
           /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' package/Payload/Locus.app/Info.plist
           /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' package/Payload/Locus.app/Info.plist
           (cd package && zip -qry ../Locus-Routes.ipa Payload)

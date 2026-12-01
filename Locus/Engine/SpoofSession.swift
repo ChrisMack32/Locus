@@ -91,6 +91,7 @@ final class SpoofSession: ObservableObject {
     private var routeLibraryLoadError: Error?
     private var joystickVector: CGVector = .zero
     private let locationKeeper = BackgroundKeepAlive()
+    private let connectionActivity = ConnectionLiveActivity()
 
     private let favoritesKey = "locus.favorites"
     private let recentsKey = "locus.recents"
@@ -244,12 +245,14 @@ final class SpoofSession: ObservableObject {
         case .success:
             simulated = nil
             status = .idle
+            connectionActivity.finish(.stopped)
             // Keep location updates running so the map puck / locate button
             // can return to the real GPS fix (not the leftover pin).
             locationKeeper.start()
         case .failure(let error):
             lastError = error.localizedDescription
             status = .dropped(error.localizedDescription)
+            connectionActivity.finish(.disconnected)
             postDropNotification(error.localizedDescription)
         }
     }
@@ -431,6 +434,7 @@ final class SpoofSession: ObservableObject {
             status = .active
             lastError = nil
             startKeepAlive(pairing: pairing)
+            connectionActivity.show(.connected)
             if markRecent {
                 pushRecent(coordinate)
             }
@@ -486,6 +490,7 @@ final class SpoofSession: ObservableObject {
                 status = .active
                 lastError = nil
             }
+            connectionActivity.show(.connected)
         case .failure(let error):
             reportLocationDrop(error)
         }
@@ -507,6 +512,7 @@ final class SpoofSession: ObservableObject {
         if !status.isDropped { postDropNotification(message) }
         let dropped = SpoofStatus.dropped(message)
         if status != dropped { status = dropped }
+        connectionActivity.show(.disconnected)
     }
 
     private func pushRecent(_ coordinate: CLLocationCoordinate2D) {
