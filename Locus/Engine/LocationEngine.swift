@@ -15,7 +15,12 @@ enum LocationEngineError: LocalizedError {
         switch self {
         case .invalidIP: return "Tunnel IP is invalid. Check Settings → Tunnel IP (usually 10.7.0.1)."
         case .pairingRead: return "Could not read the RPPairing file. Generate one with idevice_pair in RPPairing mode."
-        case .tunnelCreate: return "Could not open the developer tunnel. Is LocalDevVPN connected on Wi‑Fi?"
+        case .tunnelCreate:
+            let base = "Could not open the developer tunnel. Is LocalDevVPN connected on Wi‑Fi?"
+            if let detail = LocationEngine.lastTunnelDetail, !detail.isEmpty {
+                return "\(base)\n\nDetail: \(detail)"
+            }
+            return base
         case .remoteServer: return "Connected to the tunnel but RemoteXPC handshake failed."
         case .simulationCreate: return "Could not open Apple’s location simulation service."
         case .locationSet: return "Failed to set simulated coordinates."
@@ -57,6 +62,9 @@ enum LocationEngine {
     private static let locationClear: Int32 = 12
 
     static var isSessionActive: Bool { locationSimulation != nil }
+
+    /// Message from the last failed tunnel attempt (idevice error text), shown to the user.
+    static var lastTunnelDetail: String?
 
     static func set(latitude: Double, longitude: Double, pairingPath: String, deviceIP: String) -> Result<Void, LocationEngineError> {
         var result: Result<Void, LocationEngineError> = .failure(.locationSet)
@@ -106,6 +114,7 @@ enum LocationEngine {
         }
 
         var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         address.sin_family = sa_family_t(AF_INET)
         address.sin_port = in_port_t(49152).bigEndian
         let inetResult = deviceIP.withCString { inet_pton(AF_INET, $0, &address.sin_addr) }
@@ -134,10 +143,12 @@ enum LocationEngine {
             }
         }
         if let providerError {
+            lastTunnelDetail = providerError.pointee.message.map { String(cString: $0) }
             idevice_error_free(providerError)
             cleanup()
             return tunnelCreate
         }
+        lastTunnelDetail = nil
 
         if let remoteServerError = remote_server_connect_rsd(adapter, handshake, &remoteServer) {
             idevice_error_free(remoteServerError)
