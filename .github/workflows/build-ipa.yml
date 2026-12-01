@@ -23,7 +23,7 @@ jobs:
           xcodebuild -version
           xcodebuild -project Locus.xcodeproj -scheme Locus -configuration Release \
             -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CURRENT_PROJECT_VERSION=5 build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CURRENT_PROJECT_VERSION=6 build \
             | tee "${RUNNER_TEMP}/locus-xcodebuild.log"
       - name: Package IPA
         shell: bash

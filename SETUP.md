@@ -40,3 +40,5 @@ Install [LocalDevVPN](https://apps.apple.com/us/app/localdevvpn/id6755608044), c
 ## 4. Teleport
 
 On Wi‑Fi: drop a pin → **Teleport**. Then joystick / routes / GPX work; the session can continue on cellular.
+
+To keep a session running while using other apps or locking the screen, leave Locus in the background and keep LocalDevVPN connected. Swiping Locus out of the app switcher force-quits it and ends the connection. If the developer tunnel drops while Locus is running, Locus retries and resumes the last simulated location when the connection returns.
