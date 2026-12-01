@@ -31,7 +31,7 @@ jobs:
           mkdir -p package/Payload
           ditto build/Build/Products/Release-iphoneos/Locus.app package/Payload/Locus.app
           test -x package/Payload/Locus.app/Locus
-          xcrun lipo -verify_arch arm64 package/Payload/Locus.app/Locus
+          test "$(xcrun lipo -archs package/Payload/Locus.app/Locus)" = arm64
           /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' package/Payload/Locus.app/Info.plist
           /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' package/Payload/Locus.app/Info.plist
           (cd package && zip -qry ../Locus-Routes.ipa Payload)
