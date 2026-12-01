@@ -81,6 +81,8 @@ final class SpoofSession: ObservableObject {
 
     @Published var favorites: [SavedPlace] = []
     @Published var recents: [SavedPlace] = []
+    /// User-chosen speeds per travel mode, in km/h (missing = mode default).
+    @Published private(set) var customSpeedsKmh: [String: Double] = [:]
 
     private var resendTimer: Timer?
     private var healthTimer: Timer?
@@ -92,10 +94,39 @@ final class SpoofSession: ObservableObject {
 
     private let favoritesKey = "locus.favorites"
     private let recentsKey = "locus.recents"
+    private let speedsKey = "locus.speedsKmh"
+    static let speedRangeKmh: ClosedRange<Double> = 1...1000
 
     init() {
         favorites = SavedPlace.load(key: favoritesKey)
         recents = SavedPlace.load(key: recentsKey)
+        customSpeedsKmh = (UserDefaults.standard.dictionary(forKey: speedsKey) as? [String: Double]) ?? [:]
+    }
+
+    // MARK: - Speed
+
+    func defaultSpeedKmh(for mode: TravelMode) -> Double {
+        (mode.baseSpeed * 3.6).rounded()
+    }
+
+    func speedKmh(for mode: TravelMode) -> Double {
+        customSpeedsKmh[mode.rawValue] ?? defaultSpeedKmh(for: mode)
+    }
+
+    func setSpeedKmh(_ value: Double, for mode: TravelMode) {
+        let clamped = min(max(value, Self.speedRangeKmh.lowerBound), Self.speedRangeKmh.upperBound)
+        customSpeedsKmh[mode.rawValue] = clamped
+        UserDefaults.standard.set(customSpeedsKmh, forKey: speedsKey)
+    }
+
+    func resetSpeed(for mode: TravelMode) {
+        customSpeedsKmh.removeValue(forKey: mode.rawValue)
+        UserDefaults.standard.set(customSpeedsKmh, forKey: speedsKey)
+    }
+
+    /// Speed of the selected mode in meters per second.
+    var currentSpeed: CLLocationSpeed {
+        speedKmh(for: travelMode) / 3.6
     }
 
     var isSpoofing: Bool {
@@ -184,7 +215,7 @@ final class SpoofSession: ObservableObject {
         guard pairing.hasPairingFile, coordinates.count >= 2 else { return }
         routeTask?.cancel()
         stopJoystick()
-        let mode = travelMode
+        let baseSpeed = currentSpeed
         routeTask = Task { [weak self] in
             guard let self else { return }
             var previous = coordinates[0]
@@ -195,9 +226,10 @@ final class SpoofSession: ObservableObject {
                 if Task.isCancelled { break }
                 let distance = CLLocation(latitude: previous.latitude, longitude: previous.longitude)
                     .distance(from: CLLocation(latitude: next.latitude, longitude: next.longitude))
-                var speed = mode.baseSpeed * Double.random(in: 0.88...1.12)
-                speed = max(0.8, speed)
-                let stepMeters: CLLocationDistance = min(12, max(4, speed * 0.5))
+                var speed = baseSpeed * Double.random(in: 0.88...1.12)
+                speed = max(0.3, speed)
+                // ~2 updates per second; longer steps at high speed keep the tunnel from flooding.
+                let stepMeters: CLLocationDistance = min(60, max(4, speed * 0.5))
                 let steps = max(1, Int(ceil(distance / stepMeters)))
                 for i in 1...steps {
                     if Task.isCancelled { break }
@@ -329,7 +361,7 @@ final class SpoofSession: ObservableObject {
         guard magnitude > 0.08 else { return }
         let nx = joystickVector.dx / magnitude
         let ny = -joystickVector.dy / magnitude
-        let speed = travelMode.baseSpeed * min(1.0, magnitude) * Double.random(in: 0.9...1.1)
+        let speed = currentSpeed * min(1.0, magnitude) * Double.random(in: 0.9...1.1)
         let dt = 0.25
         let meters = speed * dt
         let next = offset(coordinate: current, eastMeters: nx * meters, northMeters: ny * meters)

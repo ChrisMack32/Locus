@@ -162,6 +162,12 @@ struct BottomControlsView: View {
     @Binding var showPlaces: Bool
 
     private let trayShape = RoundedRectangle(cornerRadius: 28, style: .continuous)
+    @State private var showSpeedEditor = false
+    @State private var speedInput = ""
+
+    private static func formatKmh(_ value: Double) -> String {
+        value.rounded() == value ? String(Int(value)) : String(format: "%.1f", value)
+    }
 
     var body: some View {
         VStack(spacing: 12) {
@@ -191,6 +197,42 @@ struct BottomControlsView: View {
                     .buttonStyle(.plain)
                 }
                 Spacer(minLength: 0)
+
+                Button {
+                    speedInput = Self.formatKmh(session.speedKmh(for: session.travelMode))
+                    showSpeedEditor = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "speedometer")
+                        Text("\(Self.formatKmh(session.speedKmh(for: session.travelMode))) km/h")
+                            .monospacedDigit()
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.7)
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 10)
+                    .frame(height: 40)
+                    .background(Capsule().fill(Color.primary.opacity(0.08)))
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+            .alert("\(session.travelMode.title) speed", isPresented: $showSpeedEditor) {
+                TextField("km/h", text: $speedInput)
+                    .keyboardType(.decimalPad)
+                Button("Save") {
+                    let text = speedInput.replacingOccurrences(of: ",", with: ".")
+                    if let value = Double(text), value > 0 {
+                        session.setSpeedKmh(value, for: session.travelMode)
+                    }
+                }
+                Button("Reset to default") {
+                    session.resetSpeed(for: session.travelMode)
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Speed in km/h for routes and the joystick (1–1000). Default: \(Self.formatKmh(session.defaultSpeedKmh(for: session.travelMode))) km/h.")
             }
 
             HStack(spacing: 10) {
