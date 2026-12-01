@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import idevice
 
 enum LocationEngineError: LocalizedError {
@@ -15,7 +16,12 @@ enum LocationEngineError: LocalizedError {
         switch self {
         case .invalidIP: return "Tunnel IP is invalid. Check Settings → Tunnel IP (usually 10.7.0.1)."
         case .pairingRead: return "Could not read the RPPairing file. Generate one with idevice_pair in RPPairing mode."
-        case .tunnelCreate: return "Could not open the developer tunnel. Is LocalDevVPN connected on Wi‑Fi?"
+        case .tunnelCreate:
+            let base = "Could not open the developer tunnel. Is LocalDevVPN connected on Wi‑Fi?"
+            if let detail = LocationEngine.lastTunnelDetail, !detail.isEmpty {
+                return "\(base)\n\nDetail: \(detail)"
+            }
+            return base
         case .remoteServer: return "Connected to the tunnel but RemoteXPC handshake failed."
         case .simulationCreate: return "Could not open Apple’s location simulation service."
         case .locationSet: return "Failed to set simulated coordinates."
@@ -57,6 +63,9 @@ enum LocationEngine {
     private static let locationClear: Int32 = 12
 
     static var isSessionActive: Bool { locationSimulation != nil }
+
+    /// Message from the last failed tunnel attempt (idevice error text), shown to the user.
+    static var lastTunnelDetail: String?
 
     static func set(latitude: Double, longitude: Double, pairingPath: String, deviceIP: String) -> Result<Void, LocationEngineError> {
         var result: Result<Void, LocationEngineError> = .failure(.locationSet)
@@ -105,10 +114,8 @@ enum LocationEngine {
             }
         }
 
-        var address = sockaddr_in()
-        address.sin_family = sa_family_t(AF_INET)
-        address.sin_port = in_port_t(49152).bigEndian
-        let inetResult = deviceIP.withCString { inet_pton(AF_INET, $0, &address.sin_addr) }
+        var targetAddress = in_addr()
+        let inetResult = deviceIP.withCString { inet_pton(AF_INET, $0, &targetAddress) }
         guard inetResult == 1 else { return invalidIP }
 
         var pairingHandle: OpaquePointer?
@@ -119,22 +126,7 @@ enum LocationEngine {
         guard let pairingHandle else { return pairingRead }
         defer { rp_pairing_file_free(pairingHandle) }
 
-        let providerError = withUnsafePointer(to: &address) { pointer in
-            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                tunnel_create_rppairing(
-                    $0,
-                    socklen_t(MemoryLayout<sockaddr_in>.stride),
-                    "LocusLocation",
-                    pairingHandle,
-                    nil,
-                    nil,
-                    &adapter,
-                    &handshake
-                )
-            }
-        }
-        if let providerError {
-            idevice_error_free(providerError)
+        guard openTunnel(to: targetAddress, pairing: pairingHandle) else {
             cleanup()
             return tunnelCreate
         }
@@ -161,6 +153,94 @@ enum LocationEngine {
         return ok
     }
 
+    // MARK: - Tunnel routes
+
+    /// How to reach the device's pairing service through the loopback tunnel.
+    private enum TunnelRoute: Equatable, CustomStringConvertible {
+        /// Direct `_remotepairing._tcp` (RPPairing JSON) port.
+        case rppairing(UInt16)
+        /// `_remoted._tcp` RSD port → RemoteXPC → RPPairing.
+        case remotexpc(UInt16)
+
+        var port: UInt16 {
+            switch self {
+            case .rppairing(let port), .remotexpc(let port): return port
+            }
+        }
+
+        var description: String {
+            switch self {
+            case .rppairing(let port): return "pairing:\(port)"
+            case .remotexpc(let port): return "rsd:\(port)"
+            }
+        }
+    }
+
+    private static let defaultRoutes: [TunnelRoute] = [.rppairing(49152), .remotexpc(58783)]
+    private static var lastGoodRoute: TunnelRoute?
+
+    /// The remote pairing port is not fixed (49152 is only the usual first dynamic port).
+    /// Try the last route that worked, the common defaults, then ports this iPhone
+    /// actually advertises over Bonjour.
+    private static func openTunnel(to target: in_addr, pairing: OpaquePointer) -> Bool {
+        var tried: [TunnelRoute] = []
+        var failures: [String] = []
+
+        func attempt(_ route: TunnelRoute) -> Bool {
+            guard !tried.contains(route) else { return false }
+            tried.append(route)
+            if let message = createTunnel(route, target: target, pairing: pairing) {
+                failures.append("\(route): \(message)")
+                cleanup()
+                return false
+            }
+            lastGoodRoute = route
+            lastTunnelDetail = nil
+            NSLog("[Locus] Tunnel open via %@", route.description)
+            return true
+        }
+
+        let first = (lastGoodRoute.map { [$0] } ?? []) + defaultRoutes
+        for route in first where attempt(route) { return true }
+
+        let discovered =
+            RemotePairingDiscovery.localPorts(type: "_remotepairing._tcp").map(TunnelRoute.rppairing)
+            + RemotePairingDiscovery.localPorts(type: "_remoted._tcp").map(TunnelRoute.remotexpc)
+        for route in discovered where attempt(route) { return true }
+
+        lastTunnelDetail = failures.joined(separator: "\n")
+        return false
+    }
+
+    /// Returns the idevice error message, or nil on success.
+    private static func createTunnel(_ route: TunnelRoute, target: in_addr, pairing: OpaquePointer) -> String? {
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = in_port_t(route.port).bigEndian
+        address.sin_addr = target
+        let length = socklen_t(MemoryLayout<sockaddr_in>.size)
+
+        let error: UnsafeMutablePointer<IdeviceFfiError>? = withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockaddrPointer in
+                switch route {
+                case .rppairing:
+                    return tunnel_create_rppairing(
+                        sockaddrPointer, length, "LocusLocation", pairing, nil, nil, &adapter, &handshake
+                    )
+                case .remotexpc:
+                    return tunnel_create_remotexpc(
+                        sockaddrPointer, length, "LocusLocation", pairing, nil, nil, &adapter, &handshake
+                    )
+                }
+            }
+        }
+        guard let error else { return nil }
+        let message = error.pointee.message.map { String(cString: $0) } ?? "code \(error.pointee.code)"
+        idevice_error_free(error)
+        return message
+    }
+
     private static func clearLocked() -> Int32 {
         guard let locationSimulation else { return locationClear }
         let err = location_simulation_clear(locationSimulation)
@@ -170,5 +250,78 @@ enum LocationEngine {
             return locationClear
         }
         return ok
+    }
+}
+
+
+/// Finds the ports the iPhone advertises for its own pairing services.
+///
+/// `remotepairingd` listens on a dynamic port. It is often 49152, but not always,
+/// and a wrong port fails with "connect: device socket io failed".
+enum RemotePairingDiscovery {
+    private final class Collector: @unchecked Sendable {
+        let lock = NSLock()
+        var ports: [UInt16] = []
+        var connections: [NWConnection] = []
+
+        func add(port: UInt16) {
+            lock.lock()
+            if !ports.contains(port) { ports.append(port) }
+            lock.unlock()
+        }
+
+        func track(_ connection: NWConnection) {
+            lock.lock()
+            connections.append(connection)
+            lock.unlock()
+        }
+
+        func finish() -> [UInt16] {
+            lock.lock()
+            let result = ports
+            let open = connections
+            connections.removeAll()
+            lock.unlock()
+            open.forEach { $0.cancel() }
+            return result
+        }
+    }
+
+    /// Browses `type` (e.g. `_remotepairing._tcp`) and resolves each result to a port.
+    /// Blocks the caller for up to `timeout` seconds; call off the main thread when possible.
+    static func localPorts(type: String, timeout: TimeInterval = 2.5) -> [UInt16] {
+        let queue = DispatchQueue(label: "com.chrismack.locus.discovery")
+        let collector = Collector()
+        var seen = Set<NWEndpoint>()
+
+        let browser = NWBrowser(for: .bonjour(type: type, domain: "local."), using: NWParameters())
+        browser.browseResultsChangedHandler = { results, _ in
+            for result in results where !seen.contains(result.endpoint) {
+                seen.insert(result.endpoint)
+                let connection = NWConnection(to: result.endpoint, using: .tcp)
+                connection.stateUpdateHandler = { state in
+                    switch state {
+                    case .ready:
+                        if case .hostPort(_, let port)? = connection.currentPath?.remoteEndpoint {
+                            collector.add(port: port.rawValue)
+                        }
+                        connection.cancel()
+                    case .failed, .waiting:
+                        connection.cancel()
+                    default:
+                        break
+                    }
+                }
+                collector.track(connection)
+                connection.start(queue: queue)
+            }
+        }
+        browser.start(queue: queue)
+
+        Thread.sleep(forTimeInterval: timeout)
+        browser.cancel()
+        let ports = collector.finish()
+        NSLog("[Locus] %@ ports: %@", type, ports.map(String.init).joined(separator: ","))
+        return ports
     }
 }
