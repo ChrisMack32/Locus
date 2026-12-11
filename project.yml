@@ -20,6 +20,9 @@ targets:
   Locus:
     type: application
     platform: iOS
+    dependencies:
+      - target: LocusStatusWidget
+        embed: true
     sources:
       - path: Locus
         excludes:
@@ -60,3 +63,21 @@ targets:
         ENABLE_BITCODE: NO
         SUPPORTS_MACCATALYST: NO
         SWIFT_OBJC_BRIDGING_HEADER: ""
+  LocusStatusWidget:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: LocusStatusWidget
+        excludes:
+          - Info.plist
+      - path: Locus/Support/ConnectionActivityAttributes.swift
+    settings:
+      base:
+        APPLICATION_EXTENSION_API_ONLY: YES
+        PRODUCT_BUNDLE_IDENTIFIER: com.chrismack.locus.StatusWidget
+        MARKETING_VERSION: "1.0.3"
+        CURRENT_PROJECT_VERSION: "4"
+        INFOPLIST_FILE: LocusStatusWidget/Info.plist
+        GENERATE_INFOPLIST_FILE: false
+        CODE_SIGN_STYLE: Automatic
+        SKIP_INSTALL: YES
