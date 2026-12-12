@@ -1,11 +1,12 @@
+import Darwin
 import Foundation
 import Network
 import idevice
 
-enum LocationEngineError: LocalizedError {
+enum LocationEngineError: LocalizedError, Sendable {
     case invalidIP
     case pairingRead
-    case tunnelCreate
+    case tunnelCreate(String)
     case remoteServer
     case simulationCreate
     case locationSet
@@ -16,9 +17,9 @@ enum LocationEngineError: LocalizedError {
         switch self {
         case .invalidIP: return "Tunnel IP is invalid. Check Settings → Tunnel IP (usually 10.7.0.1)."
         case .pairingRead: return "Could not read the RPPairing file. Generate one with idevice_pair in RPPairing mode."
-        case .tunnelCreate:
+        case .tunnelCreate(let detail):
             let base = "Could not open the developer tunnel. Is LocalDevVPN connected on Wi‑Fi?"
-            if let detail = LocationEngine.lastTunnelDetail, !detail.isEmpty {
+            if !detail.isEmpty {
                 return "\(base)\n\nDetail: \(detail)"
             }
             return base
@@ -27,19 +28,6 @@ enum LocationEngineError: LocalizedError {
         case .locationSet: return "Failed to set simulated coordinates."
         case .locationClear: return "Failed to clear simulated location."
         case .notActive: return "No active simulation session."
-        }
-    }
-
-    static func from(code: Int32) -> LocationEngineError {
-        switch code {
-        case 1: return .invalidIP
-        case 2: return .pairingRead
-        case 3: return .tunnelCreate
-        case 9: return .remoteServer
-        case 10: return .simulationCreate
-        case 11: return .locationSet
-        case 12: return .locationClear
-        default: return .locationSet
         }
     }
 }
@@ -53,36 +41,54 @@ enum LocationEngine {
     private static var remoteServer: OpaquePointer?
     private static var locationSimulation: OpaquePointer?
 
-    private static let ok: Int32 = 0
-    private static let invalidIP: Int32 = 1
-    private static let pairingRead: Int32 = 2
-    private static let tunnelCreate: Int32 = 3
-    private static let remoteServerCode: Int32 = 9
-    private static let simulationCreate: Int32 = 10
-    private static let locationSet: Int32 = 11
-    private static let locationClear: Int32 = 12
+    private static var sessionGeneration = 0
 
-    static var isSessionActive: Bool { locationSimulation != nil }
+    static var isSessionActive: Bool { queue.sync { locationSimulation != nil } }
 
-    /// Message from the last failed tunnel attempt (idevice error text), shown to the user.
-    static var lastTunnelDetail: String?
+    // Enqueue the first attempt from the same actor that initiates Stop.
+    @MainActor
+    static func set(latitude: Double, longitude: Double, pairingPath: String, deviceIP: String) async
+        -> Result<Void, LocationEngineError> {
+        let attempt: (result: Result<Void, LocationEngineError>, generation: Int, routes: [TunnelRoute])
+            = await withCheckedContinuation { continuation in
+                queue.async {
+                    let routes = (lastGoodRoute.map { [$0] } ?? []) + defaultRoutes
+                    let result = setLocked(latitude: latitude, longitude: longitude, pairingPath: pairingPath,
+                                           deviceIP: deviceIP, routes: routes)
+                    continuation.resume(returning: (result, sessionGeneration, routes))
+                }
+            }
+        guard case .failure(.tunnelCreate(let detail)) = attempt.result else { return attempt.result }
 
-    static func set(latitude: Double, longitude: Double, pairingPath: String, deviceIP: String) -> Result<Void, LocationEngineError> {
-        var result: Result<Void, LocationEngineError> = .failure(.locationSet)
-        queue.sync {
-            let code = setLocked(latitude: latitude, longitude: longitude, pairingPath: pairingPath, deviceIP: deviceIP)
-            result = code == ok ? .success(()) : .failure(.from(code: code))
+        let discovered = await RemotePairingDiscovery.localRoutes()
+        let newRoutes = discovered.filter { !attempt.routes.contains($0) }
+        guard !newRoutes.isEmpty else { return attempt.result }
+        return await withCheckedContinuation { continuation in
+            queue.async {
+                guard attempt.generation == sessionGeneration else {
+                    continuation.resume(returning: .failure(.notActive))
+                    return
+                }
+                continuation.resume(returning: setLocked(
+                    latitude: latitude, longitude: longitude, pairingPath: pairingPath,
+                    deviceIP: deviceIP, routes: newRoutes, priorFailure: detail
+                ))
+            }
         }
-        return result
     }
 
-    static func clear() -> Result<Void, LocationEngineError> {
-        var result: Result<Void, LocationEngineError> = .failure(.notActive)
+    static func clear(allowInactive: Bool) -> Result<Void, LocationEngineError> {
         queue.sync {
-            let code = clearLocked()
-            result = code == ok ? .success(()) : .failure(.from(code: code))
+            sessionGeneration += 1
+            guard let locationSimulation else { return allowInactive ? .success(()) : .failure(.notActive) }
+            let error = location_simulation_clear(locationSimulation)
+            cleanup()
+            if let error {
+                idevice_error_free(error)
+                return .failure(.locationClear)
+            }
+            return .success(())
         }
-        return result
     }
 
     private static func cleanup() {
@@ -104,43 +110,56 @@ enum LocationEngine {
         }
     }
 
-    private static func setLocked(latitude: Double, longitude: Double, pairingPath: String, deviceIP: String) -> Int32 {
+    private static func setLocked(
+        latitude: Double, longitude: Double, pairingPath: String, deviceIP: String,
+        routes: [TunnelRoute], priorFailure: String? = nil
+    ) -> Result<Void, LocationEngineError> {
         if let locationSimulation {
             if let err = location_simulation_set(locationSimulation, latitude, longitude) {
                 idevice_error_free(err)
                 cleanup()
             } else {
-                return ok
+                return .success(())
             }
         }
 
         var targetAddress = in_addr()
         let inetResult = deviceIP.withCString { inet_pton(AF_INET, $0, &targetAddress) }
-        guard inetResult == 1 else { return invalidIP }
+        guard inetResult == 1 else { return .failure(.invalidIP) }
 
         var pairingHandle: OpaquePointer?
         if let pairingError = pairingPath.withCString({ rp_pairing_file_read($0, &pairingHandle) }) {
             idevice_error_free(pairingError)
-            return pairingRead
+            return .failure(.pairingRead)
         }
-        guard let pairingHandle else { return pairingRead }
+        guard let pairingHandle else { return .failure(.pairingRead) }
         defer { rp_pairing_file_free(pairingHandle) }
 
-        guard openTunnel(to: targetAddress, pairing: pairingHandle) else {
-            cleanup()
-            return tunnelCreate
+        var failures = priorFailure.map { [$0] } ?? []
+        var tried = Set<TunnelRoute>()
+        let openedRoute = routes.first { route in
+            guard tried.insert(route).inserted else { return false }
+            if let message = createTunnel(route, target: targetAddress, pairing: pairingHandle) {
+                failures.append("\(route): \(message)")
+                cleanup()
+                return false
+            }
+            return true
+        }
+        guard let openedRoute else {
+            return .failure(.tunnelCreate(failures.joined(separator: "\n")))
         }
 
         if let remoteServerError = remote_server_connect_rsd(adapter, handshake, &remoteServer) {
             idevice_error_free(remoteServerError)
             cleanup()
-            return remoteServerCode
+            return .failure(.remoteServer)
         }
 
         if let simError = location_simulation_new(remoteServer, &locationSimulation) {
             idevice_error_free(simError)
             cleanup()
-            return simulationCreate
+            return .failure(.simulationCreate)
         }
         // location_simulation_new consumes/owns remote server lifecycle alongside handle
         remoteServer = nil
@@ -148,15 +167,16 @@ enum LocationEngine {
         if let setError = location_simulation_set(locationSimulation, latitude, longitude) {
             idevice_error_free(setError)
             cleanup()
-            return locationSet
+            return .failure(.locationSet)
         }
-        return ok
+        lastGoodRoute = openedRoute
+        return .success(())
     }
 
     // MARK: - Tunnel routes
 
     /// How to reach the device's pairing service through the loopback tunnel.
-    private enum TunnelRoute: Equatable, CustomStringConvertible {
+    fileprivate enum TunnelRoute: Hashable, Sendable, CustomStringConvertible {
         /// Direct `_remotepairing._tcp` (RPPairing JSON) port.
         case rppairing(UInt16)
         /// `_remoted._tcp` RSD port → RemoteXPC → RPPairing.
@@ -178,39 +198,6 @@ enum LocationEngine {
 
     private static let defaultRoutes: [TunnelRoute] = [.rppairing(49152), .remotexpc(58783)]
     private static var lastGoodRoute: TunnelRoute?
-
-    /// The remote pairing port is not fixed (49152 is only the usual first dynamic port).
-    /// Try the last route that worked, the common defaults, then ports this iPhone
-    /// actually advertises over Bonjour.
-    private static func openTunnel(to target: in_addr, pairing: OpaquePointer) -> Bool {
-        var tried: [TunnelRoute] = []
-        var failures: [String] = []
-
-        func attempt(_ route: TunnelRoute) -> Bool {
-            guard !tried.contains(route) else { return false }
-            tried.append(route)
-            if let message = createTunnel(route, target: target, pairing: pairing) {
-                failures.append("\(route): \(message)")
-                cleanup()
-                return false
-            }
-            lastGoodRoute = route
-            lastTunnelDetail = nil
-            NSLog("[Locus] Tunnel open via %@", route.description)
-            return true
-        }
-
-        let first = (lastGoodRoute.map { [$0] } ?? []) + defaultRoutes
-        for route in first where attempt(route) { return true }
-
-        let discovered =
-            RemotePairingDiscovery.localPorts(type: "_remotepairing._tcp").map(TunnelRoute.rppairing)
-            + RemotePairingDiscovery.localPorts(type: "_remoted._tcp").map(TunnelRoute.remotexpc)
-        for route in discovered where attempt(route) { return true }
-
-        lastTunnelDetail = failures.joined(separator: "\n")
-        return false
-    }
 
     /// Returns the idevice error message, or nil on success.
     private static func createTunnel(_ route: TunnelRoute, target: in_addr, pairing: OpaquePointer) -> String? {
@@ -241,69 +228,46 @@ enum LocationEngine {
         return message
     }
 
-    private static func clearLocked() -> Int32 {
-        guard let locationSimulation else { return locationClear }
-        let err = location_simulation_clear(locationSimulation)
-        cleanup()
-        if let err {
-            idevice_error_free(err)
-            return locationClear
-        }
-        return ok
-    }
 }
 
+private final class RemotePairingDiscovery: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "com.chrismack.locus.discovery")
+    private let localAddresses = Self.interfaceAddresses()
+    private var browsers: [NWBrowser] = []
+    private var connections: [NWConnection] = []
+    private var seen: Set<NWEndpoint> = []
+    private var routes: [LocationEngine.TunnelRoute] = []
+    private var finished = false
 
-/// Finds the ports the iPhone advertises for its own pairing services.
-///
-/// `remotepairingd` listens on a dynamic port. It is often 49152, but not always,
-/// and a wrong port fails with "connect: device socket io failed".
-enum RemotePairingDiscovery {
-    private final class Collector: @unchecked Sendable {
-        let lock = NSLock()
-        var ports: [UInt16] = []
-        var connections: [NWConnection] = []
-
-        func add(port: UInt16) {
-            lock.lock()
-            if !ports.contains(port) { ports.append(port) }
-            lock.unlock()
-        }
-
-        func track(_ connection: NWConnection) {
-            lock.lock()
-            connections.append(connection)
-            lock.unlock()
-        }
-
-        func finish() -> [UInt16] {
-            lock.lock()
-            let result = ports
-            let open = connections
-            connections.removeAll()
-            lock.unlock()
-            open.forEach { $0.cancel() }
-            return result
+    static func localRoutes() async -> [LocationEngine.TunnelRoute] {
+        await withCheckedContinuation { continuation in
+            let discovery = RemotePairingDiscovery()
+            discovery.queue.async {
+                discovery.browse("_remotepairing._tcp", route: LocationEngine.TunnelRoute.rppairing)
+                discovery.browse("_remoted._tcp", route: LocationEngine.TunnelRoute.remotexpc)
+                discovery.queue.asyncAfter(deadline: .now() + 2.5) {
+                    discovery.finished = true
+                    discovery.browsers.forEach { $0.cancel() }
+                    discovery.connections.forEach { $0.cancel() }
+                    continuation.resume(returning: discovery.routes)
+                }
+            }
         }
     }
 
-    /// Browses `type` (e.g. `_remotepairing._tcp`) and resolves each result to a port.
-    /// Blocks the caller for up to `timeout` seconds; call off the main thread when possible.
-    static func localPorts(type: String, timeout: TimeInterval = 2.5) -> [UInt16] {
-        let queue = DispatchQueue(label: "com.chrismack.locus.discovery")
-        let collector = Collector()
-        var seen = Set<NWEndpoint>()
-
+    private func browse(_ type: String, route: @escaping @Sendable (UInt16) -> LocationEngine.TunnelRoute) {
         let browser = NWBrowser(for: .bonjour(type: type, domain: "local."), using: NWParameters())
-        browser.browseResultsChangedHandler = { results, _ in
-            for result in results where !seen.contains(result.endpoint) {
-                seen.insert(result.endpoint)
+        browser.browseResultsChangedHandler = { [weak self] results, _ in
+            guard let self, !self.finished else { return }
+            for result in results where self.seen.insert(result.endpoint).inserted {
                 let connection = NWConnection(to: result.endpoint, using: .tcp)
-                connection.stateUpdateHandler = { state in
+                connection.stateUpdateHandler = { [weak self, weak connection] state in
+                    guard let self, let connection, !self.finished else { return }
                     switch state {
                     case .ready:
-                        if case .hostPort(_, let port)? = connection.currentPath?.remoteEndpoint {
-                            collector.add(port: port.rawValue)
+                        if case .hostPort(let host, let port)? = connection.currentPath?.remoteEndpoint,
+                           let address = Self.addressBytes(host), self.localAddresses.contains(address) {
+                            self.routes.append(route(port.rawValue))
                         }
                         connection.cancel()
                     case .failed, .waiting:
@@ -312,16 +276,52 @@ enum RemotePairingDiscovery {
                         break
                     }
                 }
-                collector.track(connection)
-                connection.start(queue: queue)
+                self.connections.append(connection)
+                connection.start(queue: self.queue)
             }
         }
+        browsers.append(browser)
         browser.start(queue: queue)
+    }
 
-        Thread.sleep(forTimeInterval: timeout)
-        browser.cancel()
-        let ports = collector.finish()
-        NSLog("[Locus] %@ ports: %@", type, ports.map(String.init).joined(separator: ","))
-        return ports
+    private static func addressBytes(_ host: NWEndpoint.Host) -> Data? {
+        switch host {
+        case .ipv4(let address): return address.rawValue
+        case .ipv6(let address): return normalizedIPv6(address.rawValue)
+        default: return nil
+        }
+    }
+
+    private static func normalizedIPv6(_ bytes: Data) -> Data {
+        // Darwin can embed the interface scope in link-local socket addresses.
+        guard bytes.count == 16, bytes[0] == 0xfe, bytes[1] & 0xc0 == 0x80 else { return bytes }
+        var address = bytes
+        address[2] = 0
+        address[3] = 0
+        return address
+    }
+
+    private static func interfaceAddresses() -> Set<Data> {
+        var first: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&first) == 0, let first else { return [] }
+        defer { freeifaddrs(first) }
+
+        var addresses = Set<Data>()
+        var entry: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = entry {
+            entry = current.pointee.ifa_next
+            guard let address = current.pointee.ifa_addr else { continue }
+            switch Int32(address.pointee.sa_family) {
+            case AF_INET:
+                let ipv4 = UnsafeRawPointer(address).assumingMemoryBound(to: sockaddr_in.self).pointee
+                addresses.insert(withUnsafeBytes(of: ipv4.sin_addr) { Data($0) })
+            case AF_INET6:
+                let ipv6 = UnsafeRawPointer(address).assumingMemoryBound(to: sockaddr_in6.self).pointee
+                addresses.insert(normalizedIPv6(withUnsafeBytes(of: ipv6.sin6_addr) { Data($0) }))
+            default:
+                break
+            }
+        }
+        return addresses
     }
 }

@@ -87,6 +87,7 @@ final class SpoofSession: ObservableObject {
     private var resendTimer: Timer?
     private var healthTimer: Timer?
     private var joystickTimer: Timer?
+    private var locationRequest: UUID?
     private var routeTask: Task<Void, Never>?
     private var scheduleTimer: Timer?
     private var routeLibraryLoadError: Error?
@@ -161,8 +162,13 @@ final class SpoofSession: ObservableObject {
 
     func refreshRouteSchedule(pairing: PairingStore) {
         finishScheduledRouteIfDue(pairing: pairing)
-
         let now = Date()
+        if isBusy, activeRouteSchedule == nil,
+           routeLibrary.schedules.contains(where: { $0.start <= now && now < $0.end }) {
+            armRouteScheduleTimer(at: now.addingTimeInterval(1), pairing: pairing)
+            return
+        }
+
         var library = routeLibrary
         let due = activeRouteSchedule == nil ? library.schedules.first { $0.start <= now && now < $0.end } : nil
         library.schedules.removeAll { $0.end <= now || $0.id == due?.id }
@@ -227,8 +233,11 @@ final class SpoofSession: ObservableObject {
             return
         }
         if activeRouteSchedule != nil { stop(pairing: pairing) }
+        guard !isBusy else { return }
         pin = coordinate
-        apply(coordinate, pairing: pairing, markRecent: true)
+        Task {
+            await apply(coordinate, pairing: pairing, markRecent: true)
+        }
     }
 
     func stop(pairing: PairingStore) {
@@ -241,8 +250,10 @@ final class SpoofSession: ObservableObject {
         stopJoystick()
         stopResend()
         stopHealth()
+        let wasConnecting = locationRequest != nil
+        locationRequest = nil
         isBusy = true
-        let result = LocationEngine.clear()
+        let result = LocationEngine.clear(allowInactive: wasConnecting)
         isBusy = false
         endBackground()
         switch result {
@@ -280,14 +291,18 @@ final class SpoofSession: ObservableObject {
             return
         }
         if activeRouteSchedule != nil { stop(pairing: pairing) }
+        guard !isBusy else { return }
         if simulated == nil {
-            apply(start, pairing: pairing, markRecent: false)
+            Task {
+                guard joystickActive else { return }
+                await apply(start, pairing: pairing, markRecent: false)
+            }
         }
         joystickActive = true
         joystickTimer?.invalidate()
         joystickTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
             Task { @MainActor in
-                self?.tickJoystick(pairing: pairing)
+                await self?.tickJoystick(pairing: pairing)
             }
         }
     }
@@ -314,13 +329,20 @@ final class SpoofSession: ObservableObject {
 
     @discardableResult
     private func startRoute(_ coordinates: [CLLocationCoordinate2D], mode: TravelMode, pairing: PairingStore) -> Bool {
-        guard let first = coordinates.first, coordinates.count >= 2 else { return false }
+        guard !isBusy, let first = coordinates.first, coordinates.count >= 2 else { return false }
         routeTask?.cancel()
         routeTask = nil
         stopJoystick()
-        guard apply(first, pairing: pairing, markRecent: true) else { return false }
+        let scheduleID = activeRouteSchedule?.id
         routeTask = Task { [weak self] in
-            guard let self else { return }
+            guard let self, !Task.isCancelled else { return }
+            guard await self.apply(first, pairing: pairing, markRecent: true) else {
+                if !Task.isCancelled, let scheduleID, self.activeRouteSchedule?.id == scheduleID {
+                    self.activeRouteSchedule = nil
+                    self.refreshRouteSchedule(pairing: pairing)
+                }
+                return
+            }
             for (previous, next) in zip(coordinates, coordinates.dropFirst()) {
                 if Task.isCancelled { return }
                 let distance = CLLocation(latitude: previous.latitude, longitude: previous.longitude)
@@ -338,7 +360,7 @@ final class SpoofSession: ObservableObject {
                     let delay = stepMeters / speed
                     try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
                     guard !Task.isCancelled, !self.finishScheduledRouteIfDue(pairing: pairing) else { return }
-                    self.apply(coord, pairing: pairing, markRecent: false)
+                    await self.apply(coord, pairing: pairing, markRecent: false)
                 }
             }
         }
@@ -416,18 +438,12 @@ final class SpoofSession: ObservableObject {
     }
 
     @discardableResult
-    private func apply(_ coordinate: CLLocationCoordinate2D, pairing: PairingStore, markRecent: Bool) -> Bool {
+    private func apply(_ coordinate: CLLocationCoordinate2D, pairing: PairingStore, markRecent: Bool) async -> Bool {
+        guard !isBusy, !Task.isCancelled else { return false }
         if status == .idle || status.isDropped {
             status = .connecting
         }
-        isBusy = true
-        let result = LocationEngine.set(
-            latitude: coordinate.latitude,
-            longitude: coordinate.longitude,
-            pairingPath: pairing.pairingPath,
-            deviceIP: TunnelConfig.targetIP
-        )
-        isBusy = false
+        guard let result = await setLocation(coordinate, pairing: pairing) else { return false }
         switch result {
         case .success:
             simulated = coordinate
@@ -454,7 +470,24 @@ final class SpoofSession: ObservableObject {
         }
     }
 
-    private func tickJoystick(pairing: PairingStore) {
+    private func setLocation(_ coordinate: CLLocationCoordinate2D, pairing: PairingStore) async
+        -> Result<Void, LocationEngineError>? {
+        let request = UUID()
+        locationRequest = request
+        isBusy = true
+        let result = await LocationEngine.set(
+            latitude: coordinate.latitude,
+            longitude: coordinate.longitude,
+            pairingPath: pairing.pairingPath,
+            deviceIP: TunnelConfig.targetIP
+        )
+        guard locationRequest == request else { return nil }
+        locationRequest = nil
+        isBusy = false
+        return result
+    }
+
+    private func tickJoystick(pairing: PairingStore) async {
         guard joystickActive, let current = simulated else { return }
         let magnitude = hypot(joystickVector.dx, joystickVector.dy)
         guard magnitude > 0.08 else { return }
@@ -464,7 +497,7 @@ final class SpoofSession: ObservableObject {
         let dt = 0.25
         let meters = speed * dt
         let next = offset(coordinate: current, eastMeters: nx * meters, northMeters: ny * meters)
-        apply(next, pairing: pairing, markRecent: false)
+        await apply(next, pairing: pairing, markRecent: false)
     }
 
     private func startResend(pairing: PairingStore) {
@@ -472,13 +505,8 @@ final class SpoofSession: ObservableObject {
         resendTimer = Timer.scheduledTimer(withTimeInterval: 8, repeats: true) { [weak self] timer in
             Task { @MainActor in
                 guard let self, timer.isValid, !self.finishScheduledRouteIfDue(pairing: pairing),
-                      let sim = self.simulated else { return }
-                _ = LocationEngine.set(
-                    latitude: sim.latitude,
-                    longitude: sim.longitude,
-                    pairingPath: pairing.pairingPath,
-                    deviceIP: TunnelConfig.targetIP
-                )
+                      !self.isBusy, let sim = self.simulated else { return }
+                _ = await self.setLocation(sim, pairing: pairing)
             }
         }
     }
@@ -493,13 +521,13 @@ final class SpoofSession: ObservableObject {
         healthTimer = Timer.scheduledTimer(withTimeInterval: 12, repeats: true) { [weak self] timer in
             Task { @MainActor in
                 guard let self, timer.isValid, !self.finishScheduledRouteIfDue(pairing: pairing),
-                      let sim = self.simulated else { return }
+                      !self.isBusy, let sim = self.simulated else { return }
                 if case .dropped = self.status {
                     self.status = .reconnecting
-                    self.apply(sim, pairing: pairing, markRecent: false)
+                    await self.apply(sim, pairing: pairing, markRecent: false)
                 } else if !LocationEngine.isSessionActive, self.isSpoofing {
                     self.status = .reconnecting
-                    self.apply(sim, pairing: pairing, markRecent: false)
+                    await self.apply(sim, pairing: pairing, markRecent: false)
                 }
             }
         }
