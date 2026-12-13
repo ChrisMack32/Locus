@@ -230,7 +230,7 @@ enum LocationEngine {
 
 private final class RemotePairingDiscovery: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.chrismack.locus.discovery")
-    private let localAddresses = Self.interfaceAddresses()
+    private let localAddresses = RemotePairingDiscovery.interfaceAddresses()
     private var browsers: [NWBrowser] = []
     private var connections: [NWConnection] = []
     private var seen: Set<NWEndpoint> = []
