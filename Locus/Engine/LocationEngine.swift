@@ -43,8 +43,6 @@ enum LocationEngine {
 
     private static var sessionGeneration = 0
 
-    static var isSessionActive: Bool { queue.sync { locationSimulation != nil } }
-
     // Enqueue the first attempt from the same actor that initiates Stop.
     @MainActor
     static func set(latitude: Double, longitude: Double, pairingPath: String, deviceIP: String) async

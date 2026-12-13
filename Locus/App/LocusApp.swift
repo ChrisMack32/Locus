@@ -39,7 +39,7 @@ struct LocusApp: App {
                 if showMap { session.refreshRouteSchedule(pairing: pairing) }
             }
             .onChange(of: scenePhase) { _, phase in
-                if showMap, phase == .active { session.refreshRouteSchedule(pairing: pairing) }
+                if showMap, phase == .active { session.resumeLocationSession(pairing: pairing) }
             }
             .onChange(of: showMap) { _, ready in
                 if ready { session.refreshRouteSchedule(pairing: pairing) }

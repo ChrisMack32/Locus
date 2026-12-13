@@ -1,7 +1,8 @@
+import Combine
+import CoreGraphics
 import CoreLocation
 import Foundation
 import MapKit
-import UIKit
 import UserNotifications
 
 enum TravelMode: String, CaseIterable, Identifiable, Codable {
@@ -49,7 +50,6 @@ enum SpoofStatus: Equatable {
     case idle
     case connecting
     case active
-    case reconnecting
     case dropped(String)
 
     var label: String {
@@ -57,7 +57,6 @@ enum SpoofStatus: Equatable {
         case .idle: return "Not Spoofing"
         case .connecting: return "Starting…"
         case .active: return "Spoofing"
-        case .reconnecting: return "Reconnecting…"
         case .dropped: return "Interrupted"
         }
     }
@@ -84,16 +83,16 @@ final class SpoofSession: ObservableObject {
     @Published private(set) var routeLibrary = RouteLibrary()
     @Published private(set) var activeRouteSchedule: RouteSchedule?
 
-    private var resendTimer: Timer?
-    private var healthTimer: Timer?
+    private var keepAliveTimer: Timer?
+    private var lastLocationWrite: TimeInterval = 0
     private var joystickTimer: Timer?
     private var locationRequest: UUID?
     private var routeTask: Task<Void, Never>?
     private var scheduleTimer: Timer?
     private var routeLibraryLoadError: Error?
-    private var backgroundTask = UIBackgroundTaskIdentifier.invalid
     private var joystickVector: CGVector = .zero
     private let locationKeeper = BackgroundKeepAlive()
+    private let connectionActivity = ConnectionLiveActivity()
 
     private let favoritesKey = "locus.favorites"
     private let recentsKey = "locus.recents"
@@ -221,11 +220,9 @@ final class SpoofSession: ObservableObject {
         return true
     }
 
-    var isSpoofing: Bool {
-        if case .active = status { return true }
-        if case .reconnecting = status { return true }
-        return false
-    }
+    var isSpoofing: Bool { status == .active }
+
+    var canStopSpoofing: Bool { isSpoofing || keepAliveTimer != nil }
 
     func teleport(to coordinate: CLLocationCoordinate2D, pairing: PairingStore) {
         guard pairing.hasPairingFile else {
@@ -248,24 +245,25 @@ final class SpoofSession: ObservableObject {
         routeTask?.cancel()
         routeTask = nil
         stopJoystick()
-        stopResend()
-        stopHealth()
+        keepAliveTimer?.invalidate()
+        keepAliveTimer = nil
         let wasConnecting = locationRequest != nil
         locationRequest = nil
         isBusy = true
         let result = LocationEngine.clear(allowInactive: wasConnecting)
         isBusy = false
-        endBackground()
         switch result {
         case .success:
             simulated = nil
             status = .idle
+            connectionActivity.finish(.stopped)
             // Keep location updates running so the map puck / locate button
             // can return to the real GPS fix (not the leftover pin).
             locationKeeper.start()
         case .failure(let error):
             lastError = error.localizedDescription
             status = .dropped(error.localizedDescription)
+            connectionActivity.finish(.disconnected)
             postDropNotification(error.localizedDescription)
         }
     }
@@ -278,6 +276,12 @@ final class SpoofSession: ObservableObject {
     /// Start lightweight GPS updates for the map puck / locate button.
     func startLocationUpdates() {
         locationKeeper.start()
+    }
+
+    func resumeLocationSession(pairing: PairingStore) {
+        startLocationUpdates()
+        refreshRouteSchedule(pairing: pairing)
+        Task { await keepLocationAlive(pairing: pairing, force: true) }
     }
 
     func startJoystick(pairing: PairingStore) {
@@ -450,10 +454,8 @@ final class SpoofSession: ObservableObject {
             pin = coordinate
             status = .active
             lastError = nil
-            beginBackground()
-            locationKeeper.start()
-            startResend(pairing: pairing)
-            startHealth(pairing: pairing)
+            startKeepAlive(pairing: pairing)
+            connectionActivity.show(.connected)
             if markRecent {
                 pushRecent(coordinate)
             }
@@ -461,8 +463,7 @@ final class SpoofSession: ObservableObject {
         case .failure(let error):
             lastError = error.localizedDescription
             if simulated != nil {
-                status = .dropped(error.localizedDescription)
-                postDropNotification(error.localizedDescription)
+                reportLocationDrop(error)
             } else {
                 status = .idle
             }
@@ -484,6 +485,7 @@ final class SpoofSession: ObservableObject {
         guard locationRequest == request else { return nil }
         locationRequest = nil
         isBusy = false
+        if case .success = result { lastLocationWrite = ProcessInfo.processInfo.systemUptime }
         return result
     }
 
@@ -500,42 +502,46 @@ final class SpoofSession: ObservableObject {
         await apply(next, pairing: pairing, markRecent: false)
     }
 
-    private func startResend(pairing: PairingStore) {
-        resendTimer?.invalidate()
-        resendTimer = Timer.scheduledTimer(withTimeInterval: 8, repeats: true) { [weak self] timer in
+    private static let keepAliveInterval: TimeInterval = 8
+
+    private func startKeepAlive(pairing: PairingStore) {
+        guard keepAliveTimer == nil else { return }
+        locationKeeper.start()
+        let timer = Timer(timeInterval: Self.keepAliveInterval, repeats: true) { [weak self] timer in
             Task { @MainActor in
-                guard let self, timer.isValid, !self.finishScheduledRouteIfDue(pairing: pairing),
-                      !self.isBusy, let sim = self.simulated else { return }
-                _ = await self.setLocation(sim, pairing: pairing)
+                guard timer.isValid else { return }
+                await self?.keepLocationAlive(pairing: pairing)
             }
+        }
+        keepAliveTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func keepLocationAlive(pairing: PairingStore, force: Bool = false) async {
+        guard keepAliveTimer != nil, !finishScheduledRouteIfDue(pairing: pairing), !isBusy,
+              let coordinate = simulated else { return }
+        let recovering = status.isDropped
+        guard force || recovering ||
+                ProcessInfo.processInfo.systemUptime - lastLocationWrite >= Self.keepAliveInterval else { return }
+        guard let result = await setLocation(coordinate, pairing: pairing) else { return }
+        switch result {
+        case .success:
+            if recovering {
+                status = .active
+                lastError = nil
+            }
+            connectionActivity.show(.connected)
+        case .failure(let error):
+            reportLocationDrop(error)
         }
     }
 
-    private func stopResend() {
-        resendTimer?.invalidate()
-        resendTimer = nil
-    }
-
-    private func startHealth(pairing: PairingStore) {
-        healthTimer?.invalidate()
-        healthTimer = Timer.scheduledTimer(withTimeInterval: 12, repeats: true) { [weak self] timer in
-            Task { @MainActor in
-                guard let self, timer.isValid, !self.finishScheduledRouteIfDue(pairing: pairing),
-                      !self.isBusy, let sim = self.simulated else { return }
-                if case .dropped = self.status {
-                    self.status = .reconnecting
-                    await self.apply(sim, pairing: pairing, markRecent: false)
-                } else if !LocationEngine.isSessionActive, self.isSpoofing {
-                    self.status = .reconnecting
-                    await self.apply(sim, pairing: pairing, markRecent: false)
-                }
-            }
-        }
-    }
-
-    private func stopHealth() {
-        healthTimer?.invalidate()
-        healthTimer = nil
+    private func reportLocationDrop(_ error: LocationEngineError) {
+        let message = error.localizedDescription
+        if !status.isDropped { postDropNotification(message) }
+        let dropped = SpoofStatus.dropped(message)
+        if status != dropped { status = dropped }
+        connectionActivity.show(.disconnected)
     }
 
     private func pushRecent(_ coordinate: CLLocationCoordinate2D) {
@@ -558,19 +564,6 @@ final class SpoofSession: ObservableObject {
         recents.insert(place, at: 0)
         if recents.count > 20 { recents = Array(recents.prefix(20)) }
         SavedPlace.save(recents, key: recentsKey)
-    }
-
-    private func beginBackground() {
-        guard backgroundTask == .invalid else { return }
-        backgroundTask = UIApplication.shared.beginBackgroundTask { [weak self] in
-            self?.endBackground()
-        }
-    }
-
-    private func endBackground() {
-        guard backgroundTask != .invalid else { return }
-        UIApplication.shared.endBackgroundTask(backgroundTask)
-        backgroundTask = .invalid
     }
 
     private func postDropNotification(_ message: String) {
