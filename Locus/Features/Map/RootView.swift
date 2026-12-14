@@ -57,8 +57,6 @@ struct StatusBarView: View {
             return .status("Connecting…")
         case .active:
             return .status("Spoofing")
-        case .reconnecting:
-            return .status("Reconnecting…")
         case .dropped(let reason):
             return .status(reason.isEmpty ? "Disconnected" : "Disconnected — \(reason)")
         }
@@ -73,7 +71,7 @@ struct StatusBarView: View {
         case .status:
             switch session.status {
             case .active: return LocusTheme.statusGood
-            case .connecting, .reconnecting: return LocusTheme.statusWarn
+            case .connecting: return LocusTheme.statusWarn
             case .dropped: return LocusTheme.statusBad
             case .idle: return Color.primary.opacity(0.55)
             }
@@ -220,7 +218,7 @@ struct BottomControlsView: View {
                 }
                 .buttonStyle(.plain)
 
-                if session.isSpoofing {
+                if session.canStopSpoofing {
                     Button {
                         session.stop(pairing: pairing)
                     } label: {

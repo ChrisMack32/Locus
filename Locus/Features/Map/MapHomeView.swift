@@ -31,6 +31,10 @@ struct MapHomeView: View {
         }
     }
 
+    private var preparedPath: [CLLocationCoordinate2D] {
+        routeCoords.isEmpty ? drawnPath : routeCoords
+    }
+
     var body: some View {
         ZStack(alignment: .top) {
             // Keep Map inside the safe layout bounds so MapProxy.convert matches
@@ -126,26 +130,29 @@ struct MapHomeView: View {
             guard let url = note.object as? URL else { return }
             importGPX(url)
         }
-        .fileImporter(isPresented: $showGPXImporter, allowedContentTypes: [.xml, .data], allowsMultipleSelection: false) { result in
-            if case .success(let urls) = result, let url = urls.first {
-                importGPX(url)
-            }
-        }
         .sheet(isPresented: $showRouteSheet) {
             RoutePlannerSheet(
                 start: $routeStart,
                 end: $routeEnd,
                 isRouting: $isRouting,
+                path: preparedPath,
                 onBuild: buildRoadRoute,
                 onPlay: playRoute,
                 onImportGPX: { showGPXImporter = true },
                 onExportGPX: exportGPX,
+                onLoad: loadRoute,
+                canUseDrawn: drawnPath.count >= 2,
                 onUseDrawn: {
                     routeCoords = RouteBuilder.sample(coordinates: drawnPath, every: 10)
                     drawnPath.removeAll()
                     drawMode = false
                 }
             )
+            .fileImporter(isPresented: $showGPXImporter, allowedContentTypes: [.xml, .data], allowsMultipleSelection: false) { result in
+                if case .success(let urls) = result, let url = urls.first {
+                    importGPX(url)
+                }
+            }
             .presentationDetents([.medium, .large])
         }
     }
@@ -378,7 +385,7 @@ struct MapHomeView: View {
     }
 
     private func playRoute() {
-        let path = routeCoords.isEmpty ? drawnPath : routeCoords
+        let path = preparedPath
         guard path.count >= 2 else {
             session.lastError = "Build or draw a route first."
             return
@@ -387,9 +394,25 @@ struct MapHomeView: View {
         session.followRoute(path, pairing: pairing)
     }
 
+    private func loadRoute(_ route: SavedRoute) {
+        routeCoords = route.coordinates
+        routeStart = routeCoords.first
+        routeEnd = routeCoords.last
+        drawnPath.removeAll()
+        drawMode = false
+        session.travelMode = route.mode
+        if let first = routeStart {
+            position = .region(MKCoordinateRegion(center: first, latitudinalMeters: 2000, longitudinalMeters: 2000))
+        }
+    }
+
     private func importGPX(_ url: URL) {
         do {
             let coords = try GPXCodec.parse(url)
+            guard coords.allSatisfy({ CLLocationCoordinate2DIsValid($0) }) else {
+                session.lastError = "The GPX file contains invalid coordinates."
+                return
+            }
             routeCoords = RouteBuilder.sample(coordinates: coords, every: 10)
             if let first = coords.first {
                 session.pin = first
@@ -401,7 +424,7 @@ struct MapHomeView: View {
     }
 
     private func exportGPX() {
-        let path = routeCoords.isEmpty ? drawnPath : routeCoords
+        let path = preparedPath
         guard !path.isEmpty else {
             session.lastError = "Nothing to export."
             return

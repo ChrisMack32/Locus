@@ -15,6 +15,7 @@ Free and open-source iPhone location teleport. Tap the map, search a place, or d
 - Live joystick — walk / run / cycle / drive with light speed variation
 - Walk/Drive routing on real roads & footpaths (MapKit)
 - Draw a path or import / export GPX
+- Save routes on-device and schedule one-time playback
 - Background keep-alive + live status bar + drop alerts
 - Favorites & recents
 - First-run setup walkthrough
@@ -45,6 +46,14 @@ Locus uses the MIT-licensed [idevice](https://github.com/jkcoxson/idevice) FFI t
 Also install **[LocalDevVPN](https://apps.apple.com/us/app/localdevvpn/id6755608044)** (loopback tunnel, default `10.7.0.1`), then sideload Locus.
 
 Start a teleport on Wi‑Fi first; the session can keep working on cellular afterward.
+
+### Saved routes and schedules
+
+Build a road route, use a drawn path, or import a GPX file. In **Routes**, choose **Save route** and give it a name. The saved route keeps its path and travel mode. Use its menu under **Saved routes** to load or schedule it.
+
+Set a start and end date and time. Locus starts playback automatically when it can run within that window. Playback uses the saved travel mode and holds the destination if it arrives early. At the end time, Locus stops playback and clears simulated GPS. To cancel ahead of time or stop a running schedule, use its menu under **Scheduled routes**.
+
+Keep the developer tunnel connected and allow Locus to run. iOS may delay actions while the app is suspended, and force-quitting Locus prevents it from running on schedule. A window that expires before Locus can start is skipped.
 
 ### Pokémon GO & similar games
 

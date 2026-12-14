@@ -1,0 +1,28 @@
+# Separate XcodeGen spec so the committed Locus.xcodeproj stays untouched.
+# The idevice library is device-only, so these tests compile the Network-only
+# pairing relay straight into a macOS test bundle instead of hosting the app.
+name: LocusTests
+options:
+  deploymentTarget:
+    macOS: "14.0"
+targets:
+  LocusTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: ../Locus/Engine/PairableHostAdvertiser.swift
+      - path: PairableHostAdvertiserTests.swift
+    settings:
+      base:
+        SWIFT_VERSION: "5.0"
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: com.chrismack.locus.tests
+        CODE_SIGNING_ALLOWED: NO
+schemes:
+  LocusTests:
+    build:
+      targets:
+        LocusTests: [test]
+    test:
+      targets:
+        - LocusTests
