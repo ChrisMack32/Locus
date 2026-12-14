@@ -8,3 +8,4 @@ Vendor/idevice-build/
 outputs/
 *.ipa
 Payload/
+LocusTests/*.xcodeproj/

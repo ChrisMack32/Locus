@@ -16,6 +16,14 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+      - name: Test pairing relay
+        shell: bash
+        run: |
+          set -o pipefail
+          brew install xcodegen
+          xcodegen generate --spec LocusTests/project.yml
+          xcodebuild test -project LocusTests/LocusTests.xcodeproj -scheme LocusTests \
+            -destination 'platform=macOS' -derivedDataPath build-tests
       - name: Compile Locus for iPhone
         shell: bash
         run: |
