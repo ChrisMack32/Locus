@@ -53,12 +53,12 @@ jobs:
           sdk=$(/usr/libexec/PlistBuddy -c 'Print :DTSDKName' package/Payload/Locus.app/Info.plist)
           echo "Built with $sdk"
           case "$sdk" in iphoneos27*) ;; *) echo "::error::Expected iOS 27 SDK, got $sdk"; exit 1;; esac
-          (cd package && zip -qry ../Locus-Routes.ipa Payload)
-          unzip -tq Locus-Routes.ipa
+          (cd package && zip -qry ../Locus.ipa Payload)
+          unzip -tq Locus.ipa
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: Locus-Routes-IPA
-          path: Locus-Routes.ipa
+          name: Locus-IPA
+          path: Locus.ipa
           if-no-files-found: error
           retention-days: 14
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
