@@ -20,6 +20,11 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
+          # iOS 27 pairing needs the iOS 27 SDK; an older Xcode silently builds a broken IPA.
+          ls -d /Applications/Xcode*.app
+          xcode=$(ls -d /Applications/Xcode_27*.app 2>/dev/null | sort -V | tail -1)
+          test -n "$xcode" || { echo "::error::No Xcode 27 on this runner"; exit 1; }
+          sudo xcode-select -s "$xcode"
           xcodebuild -version
           xcodebuild -project Locus.xcodeproj -scheme Locus -configuration Release \
             -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build \
@@ -37,6 +42,9 @@ jobs:
           /usr/libexec/PlistBuddy -c 'Print :NSExtension:NSExtensionPointIdentifier' "$widget/Info.plist"
           /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' package/Payload/Locus.app/Info.plist
           /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' package/Payload/Locus.app/Info.plist
+          sdk=$(/usr/libexec/PlistBuddy -c 'Print :DTSDKName' package/Payload/Locus.app/Info.plist)
+          echo "Built with $sdk"
+          case "$sdk" in iphoneos27*) ;; *) echo "::error::Expected iOS 27 SDK, got $sdk"; exit 1;; esac
           (cd package && zip -qry ../Locus-Routes.ipa Payload)
           unzip -tq Locus-Routes.ipa
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
