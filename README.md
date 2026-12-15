@@ -42,7 +42,14 @@ Locus uses the MIT-licensed [idevice](https://github.com/jkcoxson/idevice) FFI t
 
 **iOS 18–26:** import an **RPPairing** file once from [idevice_pair](https://github.com/jkcoxson/idevice_pair/releases).
 
-Also install **[LocalDevVPN](https://apps.apple.com/us/app/localdevvpn/id6755608044)** (loopback tunnel, default `10.7.0.1`), then sideload Locus.
+For new installations, use **[WireGuard](https://apps.apple.com/app/id1441195209)**
+with a private profile generated in Locus. Existing **LocalDevVPN** installations
+and custom tunnel addresses are still supported. See [tunnel setup](SETUP.md#3-connect-a-tunnel-helper).
+
+The WireGuard option is experimental. The WireGuard app routes one IPv4 address
+to a local peer inside Locus. No VPN server, DNS override, default route, or
+Network Extension entitlement for Locus is required. This does not replace Apple
+developer pairing. [Transport design and tests](WireGuard/README.md).
 
 Start a teleport on Wi‑Fi first; the session can keep working on cellular afterward.
 
@@ -60,7 +67,7 @@ Locus is for system-level teleporting. It isn’t a Pokémon GO client or an ant
 
 Building from source needs an Apple Developer account (free or paid) for code signing. The published IPA does **not** — just sideload it.
 
-1. Install [XcodeGen](https://github.com/yonaskolb/XcodeGen) if needed: `brew install xcodegen`
+1. Install [XcodeGen](https://github.com/yonaskolb/XcodeGen) and [Go 1.26+](https://go.dev/dl/): `brew install xcodegen go`. Select a physical iOS device (arm64), not Simulator. The first build needs access to the pinned Go modules; see [build notes](WireGuard/README.md#build).
 2. Set your **Team ID** in `project.yml` (`DEVELOPMENT_TEAM`), *or* pick your team under Xcode → Signing & Capabilities after generating the project.
 3. Generate and open:
 
@@ -79,4 +86,4 @@ xcodebuild -project Locus.xcodeproj -scheme Locus -configuration Release \
 
 ## License
 
-MIT. `Vendor/idevice` contains the idevice FFI (MIT). Locus is an independent open-source project and is not affiliated with Mirage / Wapixel.
+MIT. `Vendor/idevice` contains the idevice FFI (MIT). The loopback peer links wireguard-go (MIT) and Go libraries (BSD); see [notices](Locus/Resources/WireGuardLicenses.txt). Locus is an independent open-source project and is not affiliated with Mirage / Wapixel.

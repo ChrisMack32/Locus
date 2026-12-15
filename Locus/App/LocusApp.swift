@@ -1,9 +1,12 @@
+import NetworkExtension
 import SwiftUI
 
 @main
 struct LocusApp: App {
     @StateObject private var session = SpoofSession()
     @StateObject private var pairing = PairingStore()
+    @StateObject private var helper = WireGuardHelper()
+    @Environment(\.scenePhase) private var scenePhase
     @AppStorage(SetupGate.defaultsKey) private var setupComplete = false
 
     /// Map when setup finished, or when already paired outside this walkthrough.
@@ -25,6 +28,18 @@ struct LocusApp: App {
             }
             .environmentObject(session)
             .environmentObject(pairing)
+            .environmentObject(helper)
+            .onReceive(NotificationCenter.default.publisher(for: .NEVPNStatusDidChange)) { _ in
+                helper.refresh()
+            }
+            .task(id: scenePhase) {
+                guard scenePhase == .active else { return }
+                helper.resume()
+                while !Task.isCancelled {
+                    do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                    helper.refresh()
+                }
+            }
             .preferredColorScheme(.dark)
             .onOpenURL { url in
                 handleIncoming(url)

@@ -9,9 +9,7 @@ struct SettingsView: View {
     @State private var showImporter = false
     @State private var showPairOnDevice = false
     @State private var showNameEasterEgg = false
-    @State private var tunnelIP = TunnelConfig.targetIP
-    @State private var localDevVPNInstalled = LocalDevVPN.isInstalled
-    @Environment(\.scenePhase) private var scenePhase
+    @State private var tunnelIP = TunnelConfig.legacyTargetIP
 
     private var supportsOnDevicePairing: Bool {
         if #available(iOS 27.0, *) { return true }
@@ -64,37 +62,7 @@ struct SettingsView: View {
                          : "Import an RPPairing file from idevice_pair (not a SideStore lockdown .mobiledevicepairing). If the file picker fails (common in LiveContainer), enable Fix File Picker on the app, share the file into LiveContainer → Locus, or copy the plist and use Paste.")
                 }
 
-                Section {
-                    TextField("Device tunnel IP", text: $tunnelIP)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .onSubmit {
-                            TunnelConfig.setTargetIP(tunnelIP)
-                        }
-                    LabeledContent("Status") {
-                        Text(LocalDevVPN.isConnected ? "Connected" : "Not connected")
-                            .foregroundStyle(LocalDevVPN.isConnected ? LocusTheme.statusGood : LocusTheme.statusWarn)
-                    }
-                    Button("Save tunnel IP") {
-                        TunnelConfig.setTargetIP(tunnelIP)
-                    }
-                    Button {
-                        if localDevVPNInstalled {
-                            LocalDevVPN.openInstalled()
-                        } else {
-                            LocalDevVPN.openAppStore()
-                        }
-                    } label: {
-                        Label(
-                            localDevVPNInstalled ? "Open LocalDevVPN" : "Get LocalDevVPN (App Store)",
-                            systemImage: localDevVPNInstalled ? "lock.shield.fill" : "arrow.down.app.fill"
-                        )
-                    }
-                } header: {
-                    Text("Tunnel")
-                } footer: {
-                    Text("Connect LocalDevVPN before teleporting. Default tunnel IP is 10.7.0.1. Start a spoof on Wi‑Fi first; it can keep working on cellular afterward.")
-                }
+                TunnelSettingsView(tunnelIP: $tunnelIP)
 
                 Section("Privacy") {
                     Text("Fully on-device. Favorites and recents stay in UserDefaults. No analytics, no accounts, nothing uploaded.")
@@ -130,7 +98,9 @@ struct SettingsView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Done") {
-                        TunnelConfig.setTargetIP(tunnelIP)
+                        if !TunnelConfig.useWireGuard && tunnelIP != TunnelConfig.legacyTargetIP {
+                            TunnelConfig.setTargetIP(tunnelIP)
+                        }
                         dismiss()
                     }
                 }
@@ -155,14 +125,6 @@ struct SettingsView: View {
             }
             .fullScreenCover(isPresented: $showNameEasterEgg) {
                 LocusEasterEggView()
-            }
-            .onAppear {
-                localDevVPNInstalled = LocalDevVPN.isInstalled
-            }
-            .onChange(of: scenePhase) { _, phase in
-                if phase == .active {
-                    localDevVPNInstalled = LocalDevVPN.isInstalled
-                }
             }
         }
     }

@@ -33,9 +33,35 @@ File pickers often break inside LiveContainer. Do one of the following:
 3. Generate an **RPPairing** file (not lockdown / SideStore `.mobiledevicepairing`).
 4. AirDrop / Share → Open in **Locus**, **Import**, or **Paste from clipboard**.
 
-## 3. LocalDevVPN
+## 3. Connect a tunnel helper
 
-Install [LocalDevVPN](https://apps.apple.com/us/app/localdevvpn/id6755608044), connect it (default tunnel IP `10.7.0.1`).
+Use only one helper at a time. Stop any active Locus session before switching.
+
+### WireGuard (experimental)
+
+Use a build with the **WireGuard** option. Older IPAs do not contain the peer.
+
+1. Install the official [WireGuard app](https://apps.apple.com/app/id1441195209).
+2. In setup or **Settings → Tunnel**, select **WireGuard**. Tap **Save Locus.conf** and save to **On My iPhone**, not cloud storage.
+3. In WireGuard tap **+ → Create from file or archive**, select `Locus.conf`, approve the VPN configuration and turn **Locus** on.
+4. Return to Locus. Wait for **Peer authenticated**. Delete the exported file from Files and Recently Deleted after import.
+
+The profile contains a device-specific private key. Never share it, paste it in
+an issue or use another app's profile. Re-exporting reuses the keys. If a file
+was shared or you need to rotate keys, disable and remove the profile in
+WireGuard, use **Forget WireGuard keys** in Locus, then repeat steps 2–4.
+
+**Waiting for peer?** Keep Locus open and toggle the Locus profile off and on
+in WireGuard, then return. The peer runs in Locus, so suspension or a force-quit
+can interrupt the connection. If the peer cannot start, close any conflicting
+local helper and tap **Retry local peer**. A handshake verifies WireGuard only;
+check Developer Mode and pairing separately.
+
+### LocalDevVPN (existing installs)
+
+Select **LocalDevVPN** and open the installed app to connect. The default target
+is `10.7.0.1`; existing custom tunnel addresses are preserved when switching.
+[LocalDevVPN is no longer listed in the App Store](https://github.com/jkcoxson/LocalDevVPN).
 
 ## 4. Teleport
 

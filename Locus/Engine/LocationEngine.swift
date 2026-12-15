@@ -15,7 +15,7 @@ enum LocationEngineError: LocalizedError {
         switch self {
         case .invalidIP: return "Tunnel IP is invalid. Check Settings → Tunnel IP (usually 10.7.0.1)."
         case .pairingRead: return "Could not read the RPPairing file. Generate one with idevice_pair in RPPairing mode."
-        case .tunnelCreate: return "Could not open the developer tunnel. Is LocalDevVPN connected on Wi‑Fi?"
+        case .tunnelCreate: return "Could not open the developer tunnel. Check Settings → Tunnel and start on Wi‑Fi."
         case .remoteServer: return "Connected to the tunnel but RemoteXPC handshake failed."
         case .simulationCreate: return "Could not open Apple’s location simulation service."
         case .locationSet: return "Failed to set simulated coordinates."
@@ -105,6 +105,11 @@ enum LocationEngine {
             }
         }
 
+        // Never initiate pairing over an unrelated VPN or LAN while waiting
+        // for the selected WireGuard profile to authenticate.
+        if TunnelConfig.useWireGuard && !WireGuardHelper.hasAuthenticatedRoute {
+            return tunnelCreate
+        }
         var address = sockaddr_in()
         address.sin_family = sa_family_t(AF_INET)
         address.sin_port = in_port_t(49152).bigEndian

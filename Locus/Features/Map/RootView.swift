@@ -1,5 +1,4 @@
 import SwiftUI
-import NetworkExtension
 
 struct RootView: View {
     @EnvironmentObject private var session: SpoofSession
@@ -39,9 +38,8 @@ struct RootView: View {
 
 struct StatusBarView: View {
     @EnvironmentObject private var session: SpoofSession
-    @Environment(\.scenePhase) private var scenePhase
-
-    @State private var tunnelConnected = LocalDevVPN.isConnected
+    @EnvironmentObject private var helper: WireGuardHelper
+    @State private var showTunnelSettings = false
 
     private enum Display {
         case notSpoofing
@@ -52,7 +50,7 @@ struct StatusBarView: View {
     private var display: Display {
         switch session.status {
         case .idle:
-            return tunnelConnected ? .notSpoofing : .connectVPN
+            return helper.status.connected ? .notSpoofing : .connectVPN
         case .connecting:
             return .status("Connecting…")
         case .active:
@@ -83,7 +81,7 @@ struct StatusBarView: View {
     private var title: String {
         switch display {
         case .notSpoofing: return "Not Spoofing"
-        case .connectVPN: return "Connect LocalDevVPN"
+        case .connectVPN: return helper.enabled ? "Connect WireGuard" : "Connect tunnel"
         case .status(let text): return text
         }
     }
@@ -91,7 +89,13 @@ struct StatusBarView: View {
     var body: some View {
         Group {
             if case .connectVPN = display {
-                Button(action: LocalDevVPN.openOrInstall) {
+                Button {
+                    if !helper.enabled, LocalDevVPN.isInstalled {
+                        LocalDevVPN.openInstalled()
+                    } else {
+                        showTunnelSettings = true
+                    }
+                } label: {
                     statusContent
                 }
                 .buttonStyle(.plain)
@@ -99,23 +103,8 @@ struct StatusBarView: View {
                 statusContent
             }
         }
-        .onAppear { refreshTunnel() }
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .active { refreshTunnel() }
-        }
-        .onChange(of: session.status) { _, _ in
-            refreshTunnel()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .NEVPNStatusDidChange)) { _ in
-            // LocalDevVPN connection changes show up here even though we don’t own the VPN.
-            refreshTunnel()
-        }
-        .task(id: scenePhase) {
-            guard scenePhase == .active else { return }
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
-                refreshTunnel()
-            }
+        .sheet(isPresented: $showTunnelSettings) {
+            SettingsView()
         }
     }
 
@@ -148,10 +137,6 @@ struct StatusBarView: View {
         .padding(.vertical, 10)
         .locusGlass(.clear, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-    }
-
-    private func refreshTunnel() {
-        tunnelConnected = LocalDevVPN.isConnected
     }
 }
 
