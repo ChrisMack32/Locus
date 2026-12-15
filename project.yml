@@ -29,8 +29,29 @@ targets:
         buildPhase: none
       - path: Vendor/idevice/idevice.h
         buildPhase: none
+      - path: WireGuard/module.modulemap
+        buildPhase: none
+      - path: WireGuard/LocusWireGuard.h
+        buildPhase: none
+    preBuildScripts:
+      - name: Build WireGuard peer
+        script: /bin/sh "$SRCROOT/WireGuard/build.sh"
+        showEnvVars: false
+        inputFiles:
+          - "$(SRCROOT)/WireGuard/build.sh"
+          - "$(SRCROOT)/WireGuard/bind.go"
+          - "$(SRCROOT)/WireGuard/bridge.go"
+          - "$(SRCROOT)/WireGuard/loopback.go"
+          - "$(SRCROOT)/WireGuard/peer.go"
+          - "$(SRCROOT)/WireGuard/go.mod"
+          - "$(SRCROOT)/WireGuard/go.sum"
+          - "$(SRCROOT)/WireGuard/LocusWireGuard.h"
+        outputFiles:
+          - "$(BUILT_PRODUCTS_DIR)/libLocusWireGuard.a"
     settings:
       base:
+        # Go uses its module and build caches outside Xcode's build directories.
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
         PRODUCT_BUNDLE_IDENTIFIER: com.chrismack.locus
         PRODUCT_NAME: Locus
         MARKETING_VERSION: "1.0.3"
@@ -44,19 +65,27 @@ targets:
         LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks"
         LIBRARY_SEARCH_PATHS:
           - "$(inherited)"
+          - "$(BUILT_PRODUCTS_DIR)"
           - "$(PROJECT_DIR)/Vendor/idevice"
         OTHER_LDFLAGS:
           - "$(inherited)"
           - "-lidevice_ffi"
           - "-lc++"
           - "-lz"
-        OTHER_LDFLAGS[sdk=iphoneos*]:
+          - "-lLocusWireGuard"
+          - "-lresolv"
+          - "-framework"
+          - "CoreFoundation"
+          - "-framework"
+          - "Security"
+        SWIFT_INCLUDE_PATHS:
           - "$(inherited)"
-          - "-lidevice_ffi"
-          - "-lc++"
-          - "-lz"
-        SWIFT_INCLUDE_PATHS: "$(PROJECT_DIR)/Vendor/idevice"
-        HEADER_SEARCH_PATHS: "$(PROJECT_DIR)/Vendor/idevice"
+          - "$(PROJECT_DIR)/Vendor/idevice"
+          - "$(PROJECT_DIR)/WireGuard"
+        HEADER_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(PROJECT_DIR)/Vendor/idevice"
+          - "$(PROJECT_DIR)/WireGuard"
         ENABLE_BITCODE: NO
         SUPPORTS_MACCATALYST: NO
         SWIFT_OBJC_BRIDGING_HEADER: ""

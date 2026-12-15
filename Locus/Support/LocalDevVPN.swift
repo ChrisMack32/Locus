@@ -3,7 +3,6 @@ import Foundation
 import UIKit
 
 enum LocalDevVPN {
-    static let appStoreURL = URL(string: "https://apps.apple.com/us/app/localdevvpn/id6755608044")!
     static let detectURL = URL(string: "localdevvpn://")!
 
     /// Starts the tunnel, then returns to Locus via `locus://`.
@@ -35,17 +34,11 @@ enum LocalDevVPN {
         UIApplication.shared.open(enableURL)
     }
 
-    static func openAppStore() {
-        UIApplication.shared.open(appStoreURL)
-    }
-
-    /// Open LocalDevVPN to connect if installed; otherwise App Store.
-    static func openOrInstall() {
-        if isInstalled {
-            openInstalled()
-        } else {
-            openAppStore()
-        }
+    static var hasWireGuardRoute: Bool {
+        guard let source = udpRouteSourceAddress(for: TunnelConfig.defaultIP),
+              source == TunnelConfig.wireGuardAddress,
+              let name = interfaceName(owning: source) else { return false }
+        return isTunnelInterface(name)
     }
 
     /// UDP `connect` sends nothing. The kernel only picks the source address for the route.

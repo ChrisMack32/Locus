@@ -5,7 +5,17 @@ enum TunnelConfig {
     static let defaultIP = "10.7.0.1"
     static let defaultsKey = "locus.targetDeviceIP"
 
-    static var targetIP: String {
+    static let wireGuardAddress = "10.7.0.10"
+    static let helperKey = "locus.useWireGuard"
+
+    static var useWireGuard: Bool {
+        get { UserDefaults.standard.bool(forKey: helperKey) }
+        set { UserDefaults.standard.set(newValue, forKey: helperKey) }
+    }
+
+    static var targetIP: String { useWireGuard ? defaultIP : legacyTargetIP }
+
+    static var legacyTargetIP: String {
         let stored = UserDefaults.standard.string(forKey: defaultsKey)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard let stored, !stored.isEmpty else { return defaultIP }

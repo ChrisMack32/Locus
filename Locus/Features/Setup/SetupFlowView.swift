@@ -1,19 +1,19 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// First-run walkthrough: welcome → pairing → LocalDevVPN → map.
+/// First-run walkthrough: welcome → pairing → tunnel → map.
 /// Skipped when `SetupGate.isComplete` (see `LocusApp`).
 struct SetupFlowView: View {
     @EnvironmentObject private var pairing: PairingStore
     @EnvironmentObject private var session: SpoofSession
+    @EnvironmentObject private var helper: WireGuardHelper
 
     var onFinished: () -> Void
 
     @State private var step: Step
     @State private var appear = false
     @State private var showImporter = false
-    @State private var localDevVPNInstalled = LocalDevVPN.isInstalled
-    @Environment(\.scenePhase) private var scenePhase
+    @State private var tunnelIP = TunnelConfig.legacyTargetIP
 
     enum Step: Int, CaseIterable {
         case welcome
@@ -63,17 +63,6 @@ struct SetupFlowView: View {
         .animation(.spring(response: 0.45, dampingFraction: 0.86), value: step)
         .onAppear {
             withAnimation(.easeOut(duration: 0.7)) { appear = true }
-            localDevVPNInstalled = LocalDevVPN.isInstalled
-        }
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .active {
-                localDevVPNInstalled = LocalDevVPN.isInstalled
-            }
-        }
-        .onChange(of: step) { _, newStep in
-            if newStep == .vpn {
-                localDevVPNInstalled = LocalDevVPN.isInstalled
-            }
         }
         .onChange(of: pairing.hasPairingFile) { _, hasFile in
             if hasFile, step == .welcome || step == .pairing {
@@ -295,91 +284,29 @@ struct SetupFlowView: View {
         }
     }
 
-    // MARK: - LocalDevVPN
+    // MARK: - Developer tunnel
 
     private var vpnPage: some View {
-        VStack(spacing: 0) {
-            Spacer(minLength: 20)
-
-            VStack(spacing: 22) {
-                Image(systemName: "lock.shield.fill")
-                    .font(.system(size: 56, weight: .light))
-                    .foregroundStyle(LocusTheme.accent)
-
-                VStack(spacing: 10) {
-                    Text(localDevVPNInstalled ? "Connect LocalDevVPN" : "One more app")
-                        .font(.title.weight(.bold))
-
-                    Text(localDevVPNInstalled
-                         ? "LocalDevVPN is installed. Open it to turn on the private tunnel Locus needs, then come back here."
-                         : "LocalDevVPN creates a private tunnel Locus uses to talk to your phone’s location system. Install it, turn it on, then you’re ready to teleport.")
-                        .font(.body)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                VStack(alignment: .leading, spacing: 12) {
-                    if localDevVPNInstalled {
-                        tipRow(systemImage: "checkmark.circle.fill", title: "Installed", detail: "LocalDevVPN is on this iPhone.")
-                        tipRow(systemImage: "power.circle.fill", title: "Connect", detail: "Tap below to open it and start the tunnel. You’ll bounce back to Locus.")
-                    } else {
-                        tipRow(systemImage: "arrow.down.app.fill", title: "Install", detail: "Get LocalDevVPN from the App Store.")
-                        tipRow(systemImage: "power.circle.fill", title: "Connect", detail: "Open it and turn the VPN on. Leave the default IP alone.")
-                    }
-                    tipRow(systemImage: "wifi", title: "First teleport on Wi‑Fi", detail: "Start your first teleport while on Wi‑Fi. After that, it can keep working on cellular.")
-                }
-                .padding(18)
-                .locusGlass(.regular, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        VStack(spacing: 12) {
+            Text("Connect this iPhone")
+                .font(.title.weight(.bold))
+                .padding(.top, 20)
+            Form {
+                TunnelSettingsView(tunnelIP: $tunnelIP)
             }
-            .padding(.horizontal, 24)
-
-            Spacer()
-
-            VStack(spacing: 12) {
-                Button {
-                    if localDevVPNInstalled {
-                        LocalDevVPN.openInstalled()
-                    } else {
-                        LocalDevVPN.openAppStore()
-                    }
-                } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: localDevVPNInstalled ? "lock.shield.fill" : "apple.logo")
-                        Text(localDevVPNInstalled ? "Open LocalDevVPN" : "Get LocalDevVPN")
-                            .fontWeight(.semibold)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 16)
-                    .foregroundStyle(.primary)
-                    .locusGlass(.interactive, in: Capsule())
-                    .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-
-                primaryButton("I’ve connected it — continue") {
-                    onFinished()
+            .scrollContentBackground(.hidden)
+            .onAppear {
+                // Only recommend WireGuard to fresh installs. Keep existing
+                // preferences (including a custom legacy tunnel IP) untouched.
+                if UserDefaults.standard.object(forKey: TunnelConfig.helperKey) == nil,
+                   UserDefaults.standard.object(forKey: TunnelConfig.defaultsKey) == nil,
+                   !LocalDevVPN.isInstalled {
+                    helper.select(true)
                 }
             }
-            .padding(.horizontal, 24)
-            .padding(.bottom, 28)
-        }
-    }
-
-    private func tipRow(systemImage: String, title: String, detail: String) -> some View {
-        HStack(alignment: .top, spacing: 14) {
-            Image(systemName: systemImage)
-                .font(.body.weight(.semibold))
-                .foregroundStyle(LocusTheme.accent)
-                .frame(width: 28, height: 28)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.subheadline.weight(.semibold))
-                Text(detail)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+            primaryButton(helper.status.connected ? "Continue" : "Set up later", action: onFinished)
+                .padding(.horizontal, 24)
+                .padding(.bottom, 28)
         }
     }
 
@@ -422,7 +349,7 @@ enum SetupGate {
         UserDefaults.standard.set(false, forKey: inProgressKey)
     }
 
-    /// Already paired *during* this walkthrough → LocalDevVPN page.
+    /// Already paired *during* this walkthrough → tunnel page.
     /// Fresh install → welcome. Already-paired upgrades are handled in `LocusApp`.
     static func initialStep(hasPairingFile: Bool) -> SetupFlowView.Step {
         if hasPairingFile, isInProgress { return .vpn }

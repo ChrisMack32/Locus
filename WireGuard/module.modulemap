@@ -1,0 +1,4 @@
+module LocusWireGuard {
+    header "LocusWireGuard.h"
+    export *
+}
